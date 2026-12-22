@@ -1,0 +1,326 @@
+name: Compilar libpiano
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Crear el codigo fuente
+        run: |
+          mkdir -p native
+          cat > native/CMakeLists.txt <<'FIN_ARCHIVO'
+          cmake_minimum_required(VERSION 3.18)
+          project(piano CXX)
+          include(FetchContent)
+          FetchContent_Declare(oboe
+              GIT_REPOSITORY https://github.com/google/oboe.git
+              GIT_TAG 1.9.3
+              GIT_SHALLOW TRUE)
+          FetchContent_MakeAvailable(oboe)
+          add_library(piano SHARED jni.cpp)
+          target_compile_features(piano PRIVATE cxx_std_17)
+          target_compile_options(piano PRIVATE -O2 -Wall)
+          target_link_libraries(piano PRIVATE oboe log)
+          # Compatible con dispositivos de paginas de 16 KB
+          target_link_options(piano PRIVATE -Wl,-z,max-page-size=16384)
+          FIN_ARCHIVO
+          cat > native/synth.h <<'FIN_ARCHIVO'
+          // Motor de sonido, sin dependencias de Android ni de Oboe.
+          #pragma once
+          #include <algorithm>
+          #include <atomic>
+          #include <cmath>
+          #include <cstdint>
+          #include <vector>
+
+          struct Sample { std::vector<float> data; int channels, rate, frames; };
+
+          struct Region {
+              int sample, lokey, hikey, lovel, hivel, keycenter;
+              float gain, pan;             // gain lineal, pan -1..1
+              int loopStart, loopEnd;      // loopEnd < 0: sin bucle
+              float release;               // segundos
+          };
+
+          class Synth {
+          public:
+              static constexpr int kVoices = 48;
+              static constexpr int kQueue = 256;   // potencia de 2
+
+              // Llamar solo con el audio detenido
+              std::vector<Sample> samples;
+              std::vector<Region> regions;
+
+              void setRate(int r) { rate_ = r; }
+
+              // Desde Java (un hilo a la vez). type: 0 off, 1 on, 2 pedal
+              void push(int type, int note, int vel) {
+                  uint32_t w = write_.load(std::memory_order_relaxed);
+                  if (w - read_.load(std::memory_order_acquire) >= kQueue) return;
+                  queue_[w & (kQueue - 1)] = {type, note, vel};
+                  write_.store(w + 1, std::memory_order_release);
+              }
+
+              // Desde el hilo de audio: sin bloqueos, sin reservar memoria. Estereo.
+              void render(float *out, int frames) {
+                  drain();
+                  std::fill(out, out + frames * 2, 0.f);
+                  for (Voice &v : voices_) if (v.active) renderVoice(v, out, frames);
+                  for (int i = 0; i < frames * 2; i++) out[i] = std::tanh(out[i] * 0.5f);
+              }
+
+              int activeVoices() const {
+                  int n = 0;
+                  for (const Voice &v : voices_) n += v.active;
+                  return n;
+              }
+
+          private:
+              struct Event { int type, note, vel; };
+              struct Voice {
+                  bool active = false, down = false, releasing = false;
+                  int note = 0, region = -1;       // region -1: tono sintetico
+                  uint32_t age = 0;
+                  double pos = 0, step = 0;
+                  float gl = 0, gr = 0, env = 1, relMul = 1;
+                  float re[6], im[6], cr[6], ci[6]; // parciales del tono sintetico
+              };
+
+              Voice voices_[kVoices];
+              Event queue_[kQueue];
+              std::atomic<uint32_t> write_{0}, read_{0};
+              int rate_ = 48000;
+              uint32_t clock_ = 0;
+              bool pedal_ = false;
+
+              void drain() {
+                  uint32_t r = read_.load(std::memory_order_relaxed);
+                  uint32_t w = write_.load(std::memory_order_acquire);
+                  for (; r != w; r++) {
+                      const Event &e = queue_[r & (kQueue - 1)];
+                      if (e.type == 1) noteOn(e.note, e.vel);
+                      else if (e.type == 0) noteOff(e.note);
+                      else setPedal(e.vel != 0);
+                  }
+                  read_.store(r, std::memory_order_release);
+              }
+
+              void release(Voice &v) {
+                  float t = v.region >= 0 ? regions[v.region].release : 0.25f;
+                  v.releasing = true;
+                  v.relMul = std::exp(-6.9f / (std::max(t, 0.01f) * rate_)); // -60 dB en t
+              }
+
+              void noteOff(int note) {
+                  for (Voice &v : voices_) if (v.active && v.down && v.note == note) {
+                      v.down = false;
+                      if (!pedal_) release(v);
+                  }
+              }
+
+              void setPedal(bool on) {
+                  pedal_ = on;
+                  if (!on) for (Voice &v : voices_)
+                      if (v.active && !v.down && !v.releasing) release(v);
+              }
+
+              Voice &alloc() {
+                  Voice *best = &voices_[0];
+                  for (Voice &v : voices_) {
+                      if (!v.active) { best = &v; break; }
+                      if (v.releasing != best->releasing ? v.releasing : v.age < best->age) best = &v;
+                  }
+                  *best = Voice();
+                  best->active = best->down = true;
+                  best->age = clock_++;
+                  return *best;
+              }
+
+              void noteOn(int note, int vel) {
+                  noteOff(note);
+                  float vg = (vel / 127.f) * (vel / 127.f);
+                  if (regions.empty()) { startTone(note, vg); return; }
+                  for (size_t i = 0; i < regions.size(); i++) {
+                      const Region &r = regions[i];
+                      if (note < r.lokey || note > r.hikey || vel < r.lovel || vel > r.hivel) continue;
+                      Voice &v = alloc();
+                      v.note = note;
+                      v.region = (int) i;
+                      v.step = std::pow(2.0, (note - r.keycenter) / 12.0) * samples[r.sample].rate / rate_;
+                      v.gl = r.gain * vg * std::min(1.f, 1.f - r.pan);
+                      v.gr = r.gain * vg * std::min(1.f, 1.f + r.pan);
+                  }
+              }
+
+              void startTone(int note, float g) {
+                  static const float amp[6] = {1.f, .5f, .28f, .16f, .09f, .05f};
+                  Voice &v = alloc();
+                  v.note = note;
+                  v.gl = v.gr = g * 0.45f;
+                  double f = 440.0 * std::pow(2.0, (note - 69) / 12.0);
+                  for (int k = 0; k < 6; k++) {
+                      double fk = f * (k + 1) * std::sqrt(1 + 0.0004 * (k + 1) * (k + 1));
+                      double w = 2 * M_PI * fk / rate_;
+                      double t60 = 9.0 * std::pow(2.0, (48 - note) / 24.0) / (1 + 0.6 * k);
+                      double d = std::exp(-6.9 / (t60 * rate_));
+                      v.re[k] = fk < rate_ * 0.45 ? amp[k] : 0.f;
+                      v.im[k] = 0;
+                      v.cr[k] = (float) (d * std::cos(w));
+                      v.ci[k] = (float) (d * std::sin(w));
+                  }
+              }
+
+              void renderVoice(Voice &v, float *out, int frames) {
+                  for (int i = 0; i < frames; i++) {
+                      float l, r;
+                      if (v.region < 0) {
+                          l = 0;
+                          for (int k = 0; k < 6; k++) {
+                              float a = v.re[k] * v.cr[k] - v.im[k] * v.ci[k];
+                              v.im[k] = v.re[k] * v.ci[k] + v.im[k] * v.cr[k];
+                              v.re[k] = a;
+                              l += v.im[k];
+                          }
+                          r = l;
+                          if (std::fabs(v.re[0]) + std::fabs(v.im[0]) < 1e-4f) { v.active = false; return; }
+                      } else {
+                          const Region &g = regions[v.region];
+                          const Sample &s = samples[g.sample];
+                          if (g.loopEnd > g.loopStart && v.pos >= g.loopEnd)
+                              v.pos = g.loopStart + std::fmod(v.pos - g.loopStart, (double) (g.loopEnd - g.loopStart));
+                          int a = (int) v.pos;
+                          if (a + 1 >= s.frames) { v.active = false; return; }
+                          float t = (float) (v.pos - a);
+                          const float *p = &s.data[(size_t) a * s.channels];
+                          l = p[0] + t * (p[s.channels] - p[0]);
+                          r = s.channels > 1 ? p[1] + t * (p[s.channels + 1] - p[1]) : l;
+                          v.pos += v.step;
+                      }
+                      out[2 * i] += l * v.gl * v.env;
+                      out[2 * i + 1] += r * v.gr * v.env;
+                      if (v.releasing) {
+                          v.env *= v.relMul;
+                          if (v.env < 0.001f) { v.active = false; return; }
+                      }
+                  }
+              }
+          };
+          FIN_ARCHIVO
+          cat > native/jni.cpp <<'FIN_ARCHIVO'
+          #include <jni.h>
+          #include <cstring>
+          #include <oboe/Oboe.h>
+          #include <memory>
+          #include <mutex>
+          #include "synth.h"
+
+          class Engine : public oboe::AudioStreamDataCallback, public oboe::AudioStreamErrorCallback {
+          public:
+              Synth synth;
+
+              bool start() {
+                  std::lock_guard<std::mutex> g(lock_);
+                  wanted_ = true;
+                  return open();
+              }
+
+              void stop() {
+                  std::shared_ptr<oboe::AudioStream> s;
+                  {
+                      std::lock_guard<std::mutex> g(lock_);
+                      wanted_ = false;
+                      s.swap(stream_);
+                  }
+                  if (s) { s->stop(); s->close(); }
+              }
+
+              int burst() {
+                  std::lock_guard<std::mutex> g(lock_);
+                  return stream_ ? stream_->getFramesPerBurst() : 0;
+              }
+
+              oboe::DataCallbackResult onAudioReady(oboe::AudioStream *, void *data, int32_t frames) override {
+                  synth.render(static_cast<float *>(data), frames);
+                  return oboe::DataCallbackResult::Continue;
+              }
+
+              // Se desconectaron los auriculares, etc.: reabrir en la nueva salida
+              void onErrorAfterClose(oboe::AudioStream *, oboe::Result) override {
+                  std::lock_guard<std::mutex> g(lock_);
+                  stream_.reset();
+                  if (wanted_) open();
+              }
+
+          private:
+              std::mutex lock_;
+              bool wanted_ = false;
+              std::shared_ptr<oboe::AudioStream> stream_;
+
+              bool open() {
+                  if (stream_) return true;
+                  oboe::AudioStreamBuilder b;
+                  b.setDirection(oboe::Direction::Output)
+                      ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
+                      ->setSharingMode(oboe::SharingMode::Exclusive)
+                      ->setUsage(oboe::Usage::Game)
+                      ->setFormat(oboe::AudioFormat::Float)
+                      ->setFormatConversionAllowed(true)
+                      ->setChannelCount(oboe::ChannelCount::Stereo)
+                      ->setChannelConversionAllowed(true)
+                      ->setDataCallback(this)
+                      ->setErrorCallback(this);
+                  if (b.openStream(stream_) != oboe::Result::OK) { stream_.reset(); return false; }
+                  synth.setRate(stream_->getSampleRate());
+                  stream_->setBufferSizeInFrames(stream_->getFramesPerBurst() * 2);
+                  if (stream_->requestStart() != oboe::Result::OK) {
+                      stream_->close();
+                      stream_.reset();
+                      return false;
+                  }
+                  return true;
+              }
+          };
+
+          static Engine *engine() { static Engine *e = new Engine(); return e; }
+
+          #define FN(ret, name) extern "C" JNIEXPORT ret JNICALL Java_com_denso_piano_OboeEngine_##name
+
+          FN(jboolean, nStart)(JNIEnv *, jclass) { return engine()->start(); }
+          FN(void, nStop)(JNIEnv *, jclass) { engine()->stop(); }
+          FN(jint, nBurst)(JNIEnv *, jclass) { return engine()->burst(); }
+          FN(void, nEvent)(JNIEnv *, jclass, jint type, jint note, jint vel) {
+              engine()->synth.push(type, note, vel);
+          }
+          FN(jint, nAddSample)(JNIEnv *env, jclass, jfloatArray data, jint channels, jint rate) {
+              Sample s;
+              jsize n = env->GetArrayLength(data);
+              s.data.resize(n);
+              env->GetFloatArrayRegion(data, 0, n, s.data.data());
+              s.channels = channels;
+              s.rate = rate;
+              s.frames = n / channels;
+              engine()->synth.samples.push_back(std::move(s));
+              return (jint) engine()->synth.samples.size() - 1;
+          }
+          FN(void, nAddRegion)(JNIEnv *, jclass, jint sample, jint lokey, jint hikey, jint lovel, jint hivel,
+                               jint keycenter, jfloat gain, jfloat pan, jint loopStart, jint loopEnd, jfloat release) {
+              engine()->synth.regions.push_back({sample, lokey, hikey, lovel, hivel, keycenter,
+                                                 gain, pan, loopStart, loopEnd, release});
+          }
+          FIN_ARCHIVO
+      - name: Compilar para cada arquitectura
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          for ABI in arm64-v8a armeabi-v7a; do
+            cmake -S native -B build/$ABI -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI=$ABI -DANDROID_PLATFORM=android-21 -DANDROID_STL=c++_static
+            cmake --build build/$ABI --target piano -j4
+            mkdir -p jniLibs/$ABI
+            "$NDK"/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip \
+              -o jniLibs/$ABI/libpiano.so build/$ABI/libpiano.so
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jniLibs
+          path: jniLibs
+          if-no-files-found: error
