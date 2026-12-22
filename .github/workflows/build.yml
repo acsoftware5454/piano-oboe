@@ -30,7 +30,9 @@ jobs:
           #include <atomic>
           #include <cmath>
           #include <cstdint>
+          #include <mutex>
           #include <vector>
+          #include "fx.h"
 
           struct Sample { std::vector<int16_t> data; int channels, rate, frames; };
 
@@ -43,10 +45,29 @@ jobs:
               int group, offBy;            // offBy: lo corta una region de ese grupo
               int seqLength, seqPosition;  // alternancia de muestras (desde 1)
               float lorand, hirand, veltrack, keytrack, tune; // tune en semitonos
+              float attack, hold, decay, sustain;             // segundos; sustain 0..1
+          };
+
+          struct Pattern {
+              static constexpr int kMax = 192;
+              struct Hit { int step, note, vel; } hits[kMax];
+              int count = 0, steps = 16, perBeat = 4;
           };
 
           class Synth {
           public:
+              static constexpr int kDrums = 200;   // notas >= 200: bateria del ritmo, sin efectos
+              Effects fx;
+              std::atomic<float> master{1.f}, instrument{1.f}, rhythm{1.f}, bpm{100.f}, swing{0.f};
+              std::atomic<bool> playing{false};
+              std::atomic<int> step{-1};           // paso que suena, para la pantalla
+
+              void setPattern(const Pattern &p) {  // desde Java, en cualquier momento
+                  std::lock_guard<std::mutex> g(patLock_);
+                  nextPat_ = p;
+                  newPat_ = true;
+              }
+
               static constexpr int kVoices = 48;
               static constexpr int kStrings = 8;
               static constexpr int kQueue = 256;   // potencia de 2
@@ -55,20 +76,25 @@ jobs:
               std::vector<Sample> samples;
               std::vector<Region> regions;
 
-              void setRate(int r) { rate_ = r; }
+              void setRate(int r) { rate_ = r; fx.setRate(r); }
 
               // Llamar solo con el audio detenido
               void clear() {
                   samples.clear();
                   regions.clear();
                   seq_.clear();
+                  melodic_ = 0;
                   for (Voice &v : voices_) v = Voice();
                   for (float &b : bend_) b = 1;
                   read_.store(write_.load());
                   pedal_ = false;
               }
 
-              void addRegion(const Region &r) { regions.push_back(r); seq_.push_back(0); }
+              void addRegion(const Region &r) {
+                  regions.push_back(r);
+                  seq_.push_back(0);
+                  if (r.lokey < kDrums) melodic_++;
+              }
 
               // Desde Java (un hilo a la vez). type: 0 off, 1 on, 2 pedal, 3 estirar cuerda (vel en cents)
               // str: cuerda 0..7, que da una sola nota a la vez, o -1
@@ -82,9 +108,14 @@ jobs:
               // Desde el hilo de audio: sin bloqueos, sin reservar memoria. Estereo.
               void render(float *out, int frames) {
                   drain();
-                  std::fill(out, out + frames * 2, 0.f);
-                  for (Voice &v : voices_) if (v.active) renderVoice(v, out, frames);
-                  for (int i = 0; i < frames * 2; i++) out[i] = std::tanh(out[i] * 0.5f);
+                  while (frames > 0) {
+                      int n = std::min(frames, kBlock);
+                      if (sequence()) n = std::min(n, std::max(1, (int) std::ceil(untilStep_)));
+                      block(out, n);
+                      untilStep_ -= n;
+                      out += n * 2;
+                      frames -= n;
+                  }
               }
 
               int activeVoices() const {
@@ -94,6 +125,51 @@ jobs:
               }
 
           private:
+              static constexpr int kBlock = 256;
+              float drums_[kBlock * 2];
+              Pattern pat_, nextPat_;
+              std::mutex patLock_;
+              bool newPat_ = false;
+              double untilStep_ = 0;
+              int nextStep_ = 0, melodic_ = 0;
+
+              void block(float *out, int n) {
+                  std::fill(out, out + n * 2, 0.f);
+                  std::fill(drums_, drums_ + n * 2, 0.f);
+                  for (Voice &v : voices_) if (v.active) renderVoice(v, v.note >= kDrums ? drums_ : out, n);
+                  fx.process(out, n);
+                  float m = master.load() * 0.5f, a = instrument.load() * m, b = rhythm.load() * m;
+                  for (int i = 0; i < n * 2; i++) out[i] = std::tanh(out[i] * a + drums_[i] * b);
+              }
+
+              // Dispara los golpes que tocan ahora. Devuelve si el ritmo esta en marcha.
+              bool sequence() {
+                  if (patLock_.try_lock()) {
+                      if (newPat_) {
+                          pat_ = nextPat_;
+                          newPat_ = false;
+                          if (nextStep_ >= pat_.steps) nextStep_ = 0;
+                      }
+                      patLock_.unlock();
+                  }
+                  if (!playing.load()) {
+                      nextStep_ = 0;
+                      untilStep_ = 0;
+                      step.store(-1);
+                      return false;
+                  }
+                  if (untilStep_ < 0.5) {
+                      for (int i = 0; i < pat_.count; i++)
+                          if (pat_.hits[i].step == nextStep_) noteOn(kDrums + pat_.hits[i].note, pat_.hits[i].vel, -1);
+                      step.store(nextStep_);
+                      double len = 60.0 / std::max(20.f, bpm.load()) / pat_.perBeat * rate_;
+                      double sw = swing.load() * 0.34;
+                      untilStep_ += len * (nextStep_ % 2 == 0 ? 1 + sw : 1 - sw);
+                      nextStep_ = (nextStep_ + 1) % std::max(1, pat_.steps);
+                  }
+                  return true;
+              }
+
               struct Event { int type, note, vel, str; };
               struct Voice {
                   bool active = false, down = false, releasing = false;
@@ -101,6 +177,8 @@ jobs:
                   uint32_t age = 0, event = 0;
                   double pos = 0, step = 0;
                   float gl = 0, gr = 0, env = 1, relMul = 1;
+                  int stage = 3, holdLeft = 0;     // 0 ataque, 1 sostenido inicial, 2 caida, 3 estable
+                  float eg = 1, egStep = 0;
                   float re[6], im[6], cr[6], ci[6]; // parciales del tono sintetico
               };
 
@@ -174,7 +252,7 @@ jobs:
                   rnd_ ^= rnd_ << 13; rnd_ ^= rnd_ >> 17; rnd_ ^= rnd_ << 5;
                   float rnd = (rnd_ >> 8) / 16777216.f;
                   float vg = (vel / 127.f) * (vel / 127.f);
-                  if (regions.empty()) { startTone(note, vg, str); return; }
+                  if (note < kDrums && melodic_ == 0) { startTone(note, vg, str); return; }
                   for (size_t i = 0; i < regions.size(); i++) {
                       const Region &r = regions[i];
                       if (note < r.lokey || note > r.hikey || vel < r.lovel || vel > r.hivel) continue;
@@ -191,6 +269,12 @@ jobs:
                       float g = r.gain * (1 - r.veltrack + r.veltrack * vg);
                       v.region = (int) i;
                       v.step = std::pow(2.0, ((note - r.keycenter) * r.keytrack + r.tune) / 12.0) * samples[r.sample].rate / rate_;
+                      if (r.attack > 0.0005f || r.decay > 0) {
+                          v.stage = r.attack > 0.0005f ? 0 : 1;
+                          v.eg = v.stage == 0 ? 0.f : 1.f;
+                          v.egStep = 1.f / std::max(1.f, r.attack * rate_);
+                          v.holdLeft = (int) (r.hold * rate_);
+                      }
                       v.gl = g * std::min(1.f, 1.f - r.pan);
                       v.gr = g * std::min(1.f, 1.f + r.pan);
                   }
@@ -243,13 +327,285 @@ jobs:
                           r = s.channels > 1 ? k * (p[1] + t * (p[s.channels + 1] - p[1])) : l;
                           v.pos += step;
                       }
-                      out[2 * i] += l * v.gl * v.env;
-                      out[2 * i + 1] += r * v.gr * v.env;
+                      if (v.stage != 3) {
+                          const Region &g = regions[v.region];
+                          if (v.stage == 0) {
+                              v.eg += v.egStep;
+                              if (v.eg >= 1) { v.eg = 1; v.stage = 1; }
+                          } else if (v.stage == 1) {
+                              if (v.holdLeft-- <= 0) {
+                                  v.stage = g.decay > 0 ? 2 : 3;
+                                  v.egStep = std::exp(-11.5f / (std::max(g.decay, 0.001f) * rate_)); // -100 dB
+                              }
+                          } else {
+                              v.eg *= v.egStep;
+                              if (v.eg <= g.sustain) { v.eg = g.sustain; v.stage = 3; }
+                              if (v.eg < 0.0005f) { v.active = false; return; }
+                          }
+                      }
+                      out[2 * i] += l * v.gl * v.env * v.eg;
+                      out[2 * i + 1] += r * v.gr * v.env * v.eg;
                       if (v.releasing) {
                           v.env *= v.relMul;
                           if (v.env < 0.001f) { v.active = false; return; }
                       }
                   }
+              }
+          };
+          FIN_ARCHIVO
+          cat > native/fx.h <<'FIN_ARCHIVO'
+          // Efectos del instrumento. Sin dependencias de Android.
+          #pragma once
+          #include <algorithm>
+          #include <atomic>
+          #include <cmath>
+          #include <vector>
+
+          struct Biquad {
+              float b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1[2] = {0, 0}, z2[2] = {0, 0};
+
+              // tipo 0: graves, 1: campana, 2: agudos
+              void set(int type, float freq, float db, float rate) {
+                  float A = std::pow(10.f, db / 40), w = 2 * (float) M_PI * freq / rate;
+                  float c = std::cos(w), s = std::sin(w), a0;
+                  if (type == 1) {
+                      float al = s / (2 * 0.8f);
+                      a0 = 1 + al / A;
+                      b0 = 1 + al * A; b1 = -2 * c; b2 = 1 - al * A; a1 = -2 * c; a2 = 1 - al / A;
+                  } else {
+                      float k = type == 0 ? 1.f : -1.f, q = 2 * std::sqrt(A) * s * 0.7071f;
+                      a0 = (A + 1) + k * (A - 1) * c + q;
+                      b0 = A * ((A + 1) - k * (A - 1) * c + q);
+                      b1 = k * 2 * A * ((A - 1) - k * (A + 1) * c);
+                      b2 = A * ((A + 1) - k * (A - 1) * c - q);
+                      a1 = -k * 2 * ((A - 1) + k * (A + 1) * c);
+                      a2 = (A + 1) + k * (A - 1) * c - q;
+                  }
+                  b0 /= a0; b1 /= a0; b2 /= a0; a1 /= a0; a2 /= a0;
+              }
+              float run(float x, int ch) {
+                  float y = b0 * x + z1[ch];
+                  z1[ch] = b1 * x - a1 * y + z2[ch];
+                  z2[ch] = b2 * x - a2 * y;
+                  return y;
+              }
+          };
+
+          class Effects {
+          public:
+              // Valores 0..1, salvo LOW/MID/HIGH en dB (-12..12)
+              enum { COMP, DRIVE, LOW, MID, HIGH, CHORUS, REVERB, COUNT };
+              std::atomic<float> param[COUNT];
+
+              Effects() { for (auto &p : param) p.store(0.f); setRate(48000); }
+
+              void setRate(int rate) {
+                  rate_ = (float) rate;
+                  chorus_.assign((size_t) (rate * 0.04f) * 2, 0.f);
+                  cpos_ = 0;
+                  static const int comb[4] = {1116, 1277, 1422, 1617}, ap[2] = {556, 341};
+                  for (int ch = 0; ch < 2; ch++) {
+                      for (int i = 0; i < 4; i++) combs_[ch][i].init((comb[i] + ch * 23) * rate / 44100);
+                      for (int i = 0; i < 2; i++) aps_[ch][i].init((ap[i] + ch * 23) * rate / 44100);
+                  }
+                  for (float &v : eqNow_) v = 0;
+                  for (Biquad &q : eq_) q = Biquad();
+                  env_ = 0;
+                  tail_ = 0;
+              }
+
+              void process(float *x, int frames) {
+                  float p[COUNT];
+                  for (int i = 0; i < COUNT; i++) p[i] = param[i].load(std::memory_order_relaxed);
+                  if (p[COMP] > 0.01f) compress(x, frames, p[COMP]);
+                  if (p[DRIVE] > 0.01f) drive(x, frames, p[DRIVE]);
+                  static const float freq[3] = {110, 700, 3200};
+                  for (int b = 0; b < 3; b++) {
+                      float db = p[LOW + b];
+                      if (db != eqNow_[b]) { eq_[b].set(b, freq[b], db, rate_); eqNow_[b] = db; }
+                      if (std::fabs(db) < 0.05f) continue;
+                      for (int i = 0; i < frames * 2; i++) x[i] = eq_[b].run(x[i], i & 1);
+                  }
+                  if (p[CHORUS] > 0.01f) chorus(x, frames, p[CHORUS]);
+                  if (p[REVERB] > 0.01f) reverb(x, frames, p[REVERB]);
+              }
+
+          private:
+              struct Line {
+                  std::vector<float> d; size_t i = 0; float low = 0;
+                  void init(int n) { d.assign((size_t) std::max(1, n), 0.f); i = 0; low = 0; }
+              };
+              float rate_ = 48000, env_ = 0, lp_[2] = {0, 0}, eqNow_[3] = {0, 0, 0}, tail_ = 0;
+              Biquad eq_[3];
+              std::vector<float> chorus_;
+              size_t cpos_ = 0;
+              double lfo_ = 0;
+              Line combs_[2][4], aps_[2][2];
+
+              void compress(float *x, int frames, float a) {
+                  float th = std::pow(10.f, -(6 + 20 * a) / 20), make = std::pow(10.f, a * 15 / 20);
+                  float at = std::exp(-1 / (0.006f * rate_)), re = std::exp(-1 / (0.15f * rate_));
+                  for (int i = 0; i < frames; i++) {
+                      float pk = std::max(std::fabs(x[2 * i]), std::fabs(x[2 * i + 1]));
+                      env_ = pk + (pk > env_ ? at : re) * (env_ - pk);
+                      float g = env_ > th ? std::pow(env_ / th, -0.75f) : 1.f;   // 4:1
+                      x[2 * i] *= g * make;
+                      x[2 * i + 1] *= g * make;
+                  }
+              }
+
+              void drive(float *x, int frames, float a) {
+                  float pre = 1 + 40 * a * a, post = 0.55f;
+                  float k = 1 - std::exp(-2 * (float) M_PI * (7000 - 3000 * a) / rate_);
+                  for (int i = 0; i < frames * 2; i++) {
+                      float y = std::tanh(x[i] * pre + 0.12f * a) - std::tanh(0.12f * a);
+                      float &l = lp_[i & 1];
+                      l += k * (y - l);
+                      float mix = std::min(1.f, a * 5);
+                      x[i] += mix * (l * post - x[i]);
+                  }
+              }
+
+              void chorus(float *x, int frames, float a) {
+                  size_t n = chorus_.size() / 2;
+                  for (int i = 0; i < frames; i++) {
+                      lfo_ += 2 * M_PI * 0.7 / rate_;
+                      if (lfo_ > 2 * M_PI) lfo_ -= 2 * M_PI;
+                      for (int ch = 0; ch < 2; ch++) {
+                          chorus_[cpos_ * 2 + ch] = x[2 * i + ch];
+                          double d = (0.014 + 0.004 * std::sin(lfo_ + ch * M_PI / 2)) * rate_;
+                          double r = (double) cpos_ - d;
+                          if (r < 0) r += (double) n;
+                          size_t k = (size_t) r;
+                          if (k >= n) k = 0;
+                          float t = (float) (r - std::floor(r));
+                          float w = chorus_[k * 2 + ch] * (1 - t) + chorus_[((k + 1) % n) * 2 + ch] * t;
+                          x[2 * i + ch] = x[2 * i + ch] * (1 - 0.3f * a) + w * 0.7f * a;
+                      }
+                      if (++cpos_ == n) cpos_ = 0;
+                  }
+              }
+
+              void reverb(float *x, int frames, float a) {
+                  const float fb = 0.80f, damp = 0.3f;
+                  for (int i = 0; i < frames; i++) {
+                      float in = (x[2 * i] + x[2 * i + 1]) * 0.11f + 1e-20f;
+                      for (int ch = 0; ch < 2; ch++) {
+                          float s = 0;
+                          for (Line &c : combs_[ch]) {
+                              float y = c.d[c.i];
+                              c.low = y * (1 - damp) + c.low * damp;
+                              c.d[c.i] = in + c.low * fb;
+                              if (++c.i == c.d.size()) c.i = 0;
+                              s += y;
+                          }
+                          for (Line &c : aps_[ch]) {
+                              float y = c.d[c.i];
+                              c.d[c.i] = s + y * 0.5f;
+                              if (++c.i == c.d.size()) c.i = 0;
+                              s = y - s;
+                          }
+                          x[2 * i + ch] = x[2 * i + ch] * (1 - 0.25f * a) + s * 0.6f * a;
+                      }
+                  }
+              }
+          };
+          FIN_ARCHIVO
+          cat > native/recorder.h <<'FIN_ARCHIVO'
+          // Graba a WAV desde el hilo de audio sin bloquearlo.
+          #pragma once
+          #include <algorithm>
+          #include <atomic>
+          #include <chrono>
+          #include <cstdint>
+          #include <cstdio>
+          #include <thread>
+          #include <vector>
+
+          class Recorder {
+          public:
+              ~Recorder() { stop(); }
+
+              bool start(const char *path, int rate) {
+                  stop();
+                  file_ = std::fopen(path, "wb");
+                  if (!file_) return false;
+                  rate_ = rate;
+                  frames_ = 0;
+                  header();
+                  ring_.assign(kSize, 0);
+                  w_ = 0;
+                  r_ = 0;
+                  lost_ = false;
+                  quit_ = false;
+                  thread_ = std::thread([this] {
+                      while (!quit_.load()) {
+                          drain();
+                          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                      }
+                      drain();
+                  });
+                  on_.store(true, std::memory_order_release);
+                  return true;
+              }
+
+              // Cuadros grabados; negativo si se perdio audio o no se pudo escribir
+              int64_t stop() {
+                  if (!file_) return 0;
+                  on_.store(false);
+                  while (busy_.load()) std::this_thread::yield();
+                  quit_ = true;
+                  thread_.join();
+                  std::fseek(file_, 0, SEEK_SET);
+                  header();
+                  bool bad = lost_ || std::ferror(file_);
+                  std::fclose(file_);
+                  file_ = nullptr;
+                  return bad ? -frames_ : frames_;
+              }
+
+              void push(const float *x, int frames) {                 // hilo de audio
+                  busy_.store(true);
+                  if (on_.load()) {
+                      uint32_t w = w_.load(std::memory_order_relaxed), n = (uint32_t) frames * 2;
+                      if (kSize - (w - r_.load(std::memory_order_acquire)) >= n) {
+                          for (uint32_t i = 0; i < n; i++)
+                              ring_[(w + i) & (kSize - 1)] =
+                                      (int16_t) (std::max(-1.f, std::min(1.f, x[i])) * 32767);
+                          w_.store(w + n, std::memory_order_release);
+                      } else {
+                          lost_ = true;
+                      }
+                  }
+                  busy_.store(false);
+              }
+
+          private:
+              static constexpr uint32_t kSize = 1 << 18;              // casi 3 s a 48 kHz
+              std::FILE *file_ = nullptr;
+              int rate_ = 48000;
+              int64_t frames_ = 0;
+              std::vector<int16_t> ring_;
+              std::atomic<uint32_t> w_{0}, r_{0};
+              std::atomic<bool> on_{false}, busy_{false}, quit_{false}, lost_{false};
+              std::thread thread_;
+
+              void drain() {
+                  uint32_t r = r_.load(std::memory_order_relaxed), w = w_.load(std::memory_order_acquire);
+                  while (r != w) {
+                      uint32_t at = r & (kSize - 1), n = std::min(w - r, kSize - at);
+                      std::fwrite(&ring_[at], 2, n, file_);
+                      r += n;
+                      frames_ += n / 2;
+                  }
+                  r_.store(r, std::memory_order_release);
+              }
+
+              void header() {
+                  uint32_t bytes = (uint32_t) (frames_ * 4), h[11] = {
+                          0x46464952, bytes + 36, 0x45564157, 0x20746d66, 16, 0x00020001,
+                          (uint32_t) rate_, (uint32_t) rate_ * 4, 0x00100004, 0x61746164, bytes};
+                  std::fwrite(h, 4, 11, file_);
               }
           };
           FIN_ARCHIVO
@@ -260,11 +616,18 @@ jobs:
           #include <memory>
           #include <mutex>
           #include <new>
+          #include "recorder.h"
           #include "synth.h"
 
           class Engine : public oboe::AudioStreamDataCallback, public oboe::AudioStreamErrorCallback {
           public:
               Synth synth;
+              Recorder recorder;
+
+              int rate() {
+                  std::lock_guard<std::mutex> g(lock_);
+                  return stream_ ? stream_->getSampleRate() : 0;
+              }
 
               bool start() {
                   std::lock_guard<std::mutex> g(lock_);
@@ -289,6 +652,7 @@ jobs:
 
               oboe::DataCallbackResult onAudioReady(oboe::AudioStream *, void *data, int32_t frames) override {
                   synth.render(static_cast<float *>(data), frames);
+                  recorder.push(static_cast<float *>(data), frames);
                   return oboe::DataCallbackResult::Continue;
               }
 
@@ -336,7 +700,7 @@ jobs:
           FN(jboolean, nStart)(JNIEnv *, jclass) { return engine()->start(); }
           FN(void, nStop)(JNIEnv *, jclass) { engine()->stop(); }
           FN(jint, nBurst)(JNIEnv *, jclass) { return engine()->burst(); }
-          FN(jint, nVersion)(JNIEnv *, jclass) { return 2; }
+          FN(jint, nVersion)(JNIEnv *, jclass) { return 3; }
           FN(void, nClear)(JNIEnv *, jclass) { engine()->synth.clear(); } // con el audio detenido
           FN(void, nEvent)(JNIEnv *, jclass, jint type, jint note, jint vel, jint str) {
               engine()->synth.push(type, note, vel, str);
@@ -359,16 +723,53 @@ jobs:
           // Orden de i[] y f[]: ver OboeEngine.add()
           FN(void, nAddRegion)(JNIEnv *env, jclass, jintArray ia, jfloatArray fa) {
               jint i[13];
-              jfloat f[8];
+              jfloat f[12];
               env->GetIntArrayRegion(ia, 0, 13, i);
-              env->GetFloatArrayRegion(fa, 0, 8, f);
+              env->GetFloatArrayRegion(fa, 0, 12, f);
               Region r;
               r.sample = i[0]; r.lokey = i[1]; r.hikey = i[2]; r.lovel = i[3]; r.hivel = i[4];
               r.keycenter = i[5]; r.loopStart = i[6]; r.loopEnd = i[7]; r.oneShot = i[8] != 0;
               r.group = i[9]; r.offBy = i[10]; r.seqLength = i[11]; r.seqPosition = i[12];
               r.gain = f[0]; r.pan = f[1]; r.release = f[2]; r.lorand = f[3];
               r.hirand = f[4]; r.veltrack = f[5]; r.keytrack = f[6]; r.tune = f[7];
+              r.attack = f[8]; r.hold = f[9]; r.decay = f[10]; r.sustain = f[11];
               engine()->synth.addRegion(r);
+          }
+          // 0..6: efectos; 7 volumen general, 8 instrumento, 9 ritmo, 10 pulsos por minuto, 11 swing
+          FN(void, nParam)(JNIEnv *, jclass, jint id, jfloat v) {
+              Synth &s = engine()->synth;
+              if (id >= 0 && id < Effects::COUNT) s.fx.param[id].store(v);
+              else if (id == 7) s.master.store(v);
+              else if (id == 8) s.instrument.store(v);
+              else if (id == 9) s.rhythm.store(v);
+              else if (id == 10) s.bpm.store(v);
+              else if (id == 11) s.swing.store(v);
+          }
+          // hits: paso, nota, fuerza, paso, nota, fuerza...
+          FN(void, nPattern)(JNIEnv *env, jclass, jintArray hits, jint steps, jint perBeat) {
+              Pattern p;
+              int n = env->GetArrayLength(hits) / 3;
+              p.count = n < Pattern::kMax ? n : Pattern::kMax;
+              p.steps = steps;
+              p.perBeat = perBeat;
+              static_assert(sizeof(Pattern::Hit) == 3 * sizeof(jint), "Hit");
+              env->GetIntArrayRegion(hits, 0, p.count * 3, reinterpret_cast<jint *>(p.hits));
+              engine()->synth.setPattern(p);
+          }
+          FN(void, nPlay)(JNIEnv *, jclass, jboolean on) { engine()->synth.playing.store(on); }
+          FN(jint, nStep)(JNIEnv *, jclass) { return engine()->synth.step.load(); }
+          FN(jboolean, nRecord)(JNIEnv *env, jclass, jstring path) {
+              int rate = engine()->rate();
+              if (rate == 0) return false;
+              const char *p = env->GetStringUTFChars(path, nullptr);
+              bool ok = engine()->recorder.start(p, rate);
+              env->ReleaseStringUTFChars(path, p);
+              return ok;
+          }
+          // Segundos grabados; negativo si hubo fallos
+          FN(jfloat, nRecordStop)(JNIEnv *, jclass) {
+              int rate = engine()->rate();
+              return (jfloat) engine()->recorder.stop() / (rate > 0 ? rate : 48000);
           }
           FIN_ARCHIVO
       - name: Compilar para cada arquitectura
@@ -385,6 +786,6 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: jniLibs-v2
+          name: jniLibs-v3
           path: jniLibs
           if-no-files-found: error
