@@ -67,8 +67,8 @@ jobs:
 
           class Synth {
           public:
-              static constexpr int kChannels = 16;
-              static constexpr int kRhythm = 16;   // canal extra: bateria del ritmo, sin efectos
+              static constexpr int kChannels = 48;     // 0..15 canales, 16 mano izquierda, resto banco
+              static constexpr int kRhythm = 48;   // canal extra: bateria del ritmo, sin efectos
 
               struct Channel {
                   Effects fx;
@@ -783,7 +783,7 @@ jobs:
           FN(jboolean, nStart)(JNIEnv *, jclass) { return engine()->start(); }
           FN(void, nStop)(JNIEnv *, jclass) { engine()->stop(); }
           FN(jint, nBurst)(JNIEnv *, jclass) { return engine()->burst(); }
-          FN(jint, nVersion)(JNIEnv *, jclass) { return 4; }
+          FN(jint, nVersion)(JNIEnv *, jclass) { return 5; }
           // Cargar: nBegin, nAddSample/nAddRegion..., nCommit
           FN(void, nBegin)(JNIEnv *, jclass) { engine()->staging = std::make_unique<Instrument>(); }
           FN(void, nCommit)(JNIEnv *, jclass, jint chan, jboolean tone) {
@@ -792,9 +792,9 @@ jobs:
               engine()->synth.publish(chan, std::move(engine()->staging));
           }
           FN(void, nRemove)(JNIEnv *, jclass, jint chan) {
-              engine()->staging.reset();
               if (chan >= 0 && chan <= Synth::kRhythm) engine()->synth.publish(chan, nullptr);
           }
+          FN(void, nDiscard)(JNIEnv *, jclass) { engine()->staging.reset(); }   // carga fallida
           FN(void, nEvent)(JNIEnv *, jclass, jint chan, jint type, jint note, jint vel, jint str) {
               engine()->synth.push(chan, type, note, vel, str);
           }
@@ -890,6 +890,6 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: jniLibs-v4
+          name: jniLibs-v5
           path: jniLibs
           if-no-files-found: error
