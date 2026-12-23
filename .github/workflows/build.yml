@@ -75,6 +75,7 @@ jobs:
 
               struct Channel {
                   Effects fx;
+                  MasterEq eq;                         // ecualizador propio del sonido
                   std::atomic<float> volume{1.f}, pan{0.f}, peak{0.f};
                   std::atomic<bool> mute{false};
                   std::atomic<float> release{0.f};     // segundos; 0: el del instrumento
@@ -104,7 +105,7 @@ jobs:
               void setRate(int r) {
                   rate_ = r;
                   eq.setRate(r);
-                  for (int c = 0; c < kChannels; c++) chan[c].fx.setRate(r);
+                  for (int c = 0; c < kChannels; c++) { chan[c].fx.setRate(r); chan[c].eq.setRate(r); }
               }
 
               // Cambia el instrumento de un canal con el audio en marcha; nullptr lo vacia.
@@ -195,7 +196,7 @@ jobs:
                           if (v.active && v.chan == c) renderVoice(v, h, bus_, n);
                       float g = c == kRhythm ? rhythm.load() : h.mute.load() ? 0.f : h.volume.load() * h.cc * h.expr;
                       float p = h.pan.load(), l = g * std::min(1.f, 1 - p), r = g * std::min(1.f, 1 + p);
-                      if (c != kRhythm) h.fx.process(bus_, n);
+                      if (c != kRhythm) { h.fx.process(bus_, n); h.eq.process(bus_, n); }
                       float dl = (l - h.gl) / n, dr = (r - h.gr) / n, top = 0;  // sin saltos de volumen
                       for (int i = 0; i < n; i++) {
                           h.gl += dl;
@@ -521,7 +522,7 @@ jobs:
               }
           };
 
-          // Ecualizador general: 9 bandas de una octava, en dB.
+          // Ecualizador general o de un canal: 9 bandas de una octava, en dB.
           // Filtro de estado variable: se puede mover mientras suena sin saltos.
           class MasterEq {
           public:
@@ -881,7 +882,7 @@ jobs:
           FN(jboolean, nStart)(JNIEnv *, jclass) { return engine()->start(); }
           FN(void, nStop)(JNIEnv *, jclass) { engine()->stop(); }
           FN(jint, nBurst)(JNIEnv *, jclass) { return engine()->burst(); }
-          FN(jint, nVersion)(JNIEnv *, jclass) { return 7; }
+          FN(jint, nVersion)(JNIEnv *, jclass) { return 8; }
           // Cargar: nBegin, nAddSample/nAddRegion..., nCommit
           FN(void, nBegin)(JNIEnv *, jclass) { engine()->staging = std::make_shared<Instrument>(); }
           FN(void, nCommit)(JNIEnv *, jclass, jint chan, jboolean tone) {
@@ -939,7 +940,8 @@ jobs:
               else if (id == 11) s.swing.store(v);
               else if (id >= 20 && id < 20 + MasterEq::kBands) s.eq.gain[id - 20].store(std::max(-18.f, std::min(18.f, v)));
           }
-          // 0..6: efectos; 7 volumen, 8 paneo (-1..1), 9 silencio, 10 release en segundos (0: el propio)
+          // 0..6: efectos; 7 volumen, 8 paneo (-1..1), 9 silencio, 10 release en segundos (0: el propio),
+          // 20..28 ecualizador del canal en dB
           FN(void, nChannel)(JNIEnv *, jclass, jint chan, jint id, jfloat v) {
               if (chan < 0 || chan >= Synth::kChannels) return;
               Synth::Channel &c = engine()->synth.chan[chan];
@@ -948,6 +950,7 @@ jobs:
               else if (id == 8) c.pan.store(v);
               else if (id == 9) c.mute.store(v > 0);
               else if (id == 10) c.release.store(v);
+              else if (id >= 20 && id < 20 + MasterEq::kBands) c.eq.gain[id - 20].store(std::max(-18.f, std::min(18.f, v)));
           }
           // Nivel maximo desde la ultima consulta
           FN(jfloat, nPeak)(JNIEnv *, jclass, jint chan) {
@@ -994,6 +997,6 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: jniLibs-v7
+          name: jniLibs-v8
           path: jniLibs
           if-no-files-found: error
