@@ -30,6 +30,7 @@ jobs:
           #include <atomic>
           #include <cmath>
           #include <cstdint>
+          #include <memory>
           #include <mutex>
           #include <vector>
           #include "fx.h"
@@ -48,6 +49,16 @@ jobs:
               float attack, hold, decay, sustain;             // segundos; sustain 0..1
           };
 
+          // Lo que suena en un canal. No cambia despues de publicarse (salvo seq).
+          struct Instrument {
+              std::vector<Sample> samples;
+              std::vector<Region> regions;
+              std::vector<int> seq;
+              bool tone = false;                              // piano sintetico, sin muestras
+
+              void add(const Region &r) { regions.push_back(r); seq.push_back(0); }
+          };
+
           struct Pattern {
               static constexpr int kMax = 192;
               struct Hit { int step, note, vel; } hits[kMax];
@@ -56,9 +67,21 @@ jobs:
 
           class Synth {
           public:
-              static constexpr int kDrums = 200;   // notas >= 200: bateria del ritmo, sin efectos
-              Effects fx;
-              std::atomic<float> master{1.f}, instrument{1.f}, rhythm{1.f}, bpm{100.f}, swing{0.f};
+              static constexpr int kChannels = 16;
+              static constexpr int kRhythm = 16;   // canal extra: bateria del ritmo, sin efectos
+
+              struct Channel {
+                  Effects fx;
+                  std::atomic<float> volume{1.f}, pan{0.f}, peak{0.f};
+                  std::atomic<bool> mute{false};
+                  // Solo del hilo de audio
+                  bool pedal = false;
+                  float bend = 1, mod = 0, cc = 1, expr = 1, pitch = 1, gl = 0, gr = 0;
+                  float str[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+                  int tail = 0;
+              };
+              Channel chan[kChannels + 1];
+              std::atomic<float> master{1.f}, rhythm{1.f}, bpm{100.f}, swing{0.f};
               std::atomic<bool> playing{false};
               std::atomic<int> step{-1};           // paso que suena, para la pantalla
 
@@ -68,45 +91,45 @@ jobs:
                   newPat_ = true;
               }
 
-              static constexpr int kVoices = 48;
+              static constexpr int kVoices = 96;
               static constexpr int kStrings = 8;
-              static constexpr int kQueue = 256;   // potencia de 2
+              static constexpr int kQueue = 1024;   // potencia de 2
 
-              // Llamar solo con el audio detenido
-              std::vector<Sample> samples;
-              std::vector<Region> regions;
-
-              void setRate(int r) { rate_ = r; fx.setRate(r); }
-
-              // Llamar solo con el audio detenido
-              void clear() {
-                  samples.clear();
-                  regions.clear();
-                  seq_.clear();
-                  melodic_ = 0;
-                  for (Voice &v : voices_) v = Voice();
-                  for (float &b : bend_) b = 1;
-                  read_.store(write_.load());
-                  pedal_ = false;
+              // Con el audio detenido
+              void setRate(int r) {
+                  rate_ = r;
+                  for (int c = 0; c < kChannels; c++) chan[c].fx.setRate(r);
               }
 
-              void addRegion(const Region &r) {
-                  regions.push_back(r);
-                  seq_.push_back(0);
-                  if (r.lokey < kDrums) melodic_++;
+              // Cambia el instrumento de un canal con el audio en marcha; nullptr lo vacia.
+              // El anterior se libera aqui, nunca en el hilo de audio.
+              void publish(int c, std::unique_ptr<Instrument> next) {
+                  {
+                      std::lock_guard<std::mutex> g(slotLock_);
+                      for (Voice &v : voices_) if (v.chan == c) v.active = false;
+                      slots_[c].swap(next);
+                  }
               }
 
-              // Desde Java (un hilo a la vez). type: 0 off, 1 on, 2 pedal, 3 estirar cuerda (vel en cents)
+              enum { OFF, ON, PEDAL, STRING, BEND, MOD, VOLUME, EXPRESSION, SILENCE };
+
+              // Desde Java (un hilo a la vez). STRING y BEND: vel en cents.
               // str: cuerda 0..7, que da una sola nota a la vez, o -1
-              void push(int type, int note, int vel, int str = -1) {
+              void push(int c, int type, int note, int vel, int str = -1) {
+                  if (c < 0 || c >= kChannels) return;
                   uint32_t w = write_.load(std::memory_order_relaxed);
                   if (w - read_.load(std::memory_order_acquire) >= kQueue) return;
-                  queue_[w & (kQueue - 1)] = {type, note, vel, str < kStrings ? str : -1};
+                  queue_[w & (kQueue - 1)] = {c, type, note, vel, str < kStrings ? str : -1};
                   write_.store(w + 1, std::memory_order_release);
               }
 
-              // Desde el hilo de audio: sin bloqueos, sin reservar memoria. Estereo.
+              // Desde el hilo de audio: sin esperas, sin reservar memoria. Estereo.
               void render(float *out, int frames) {
+                  std::unique_lock<std::mutex> g(slotLock_, std::try_to_lock);
+                  if (!g.owns_lock()) {                               // justo se publica un instrumento
+                      std::fill(out, out + frames * 2, 0.f);
+                      return;
+                  }
                   drain();
                   while (frames > 0) {
                       int n = std::min(frames, kBlock);
@@ -125,21 +148,51 @@ jobs:
               }
 
           private:
-              static constexpr int kBlock = 256;
-              float drums_[kBlock * 2];
+              static constexpr int kBlock = 64;
+              float bus_[kBlock * 2];
+              std::unique_ptr<Instrument> slots_[kChannels + 1];
+              std::mutex slotLock_;
+              double lfo_ = 0;
               Pattern pat_, nextPat_;
               std::mutex patLock_;
               bool newPat_ = false;
               double untilStep_ = 0;
-              int nextStep_ = 0, melodic_ = 0;
+              int nextStep_ = 0;
 
               void block(float *out, int n) {
                   std::fill(out, out + n * 2, 0.f);
-                  std::fill(drums_, drums_ + n * 2, 0.f);
-                  for (Voice &v : voices_) if (v.active) renderVoice(v, v.note >= kDrums ? drums_ : out, n);
-                  fx.process(out, n);
-                  float m = master.load() * 0.5f, a = instrument.load() * m, b = rhythm.load() * m;
-                  for (int i = 0; i < n * 2; i++) out[i] = std::tanh(out[i] * a + drums_[i] * b);
+                  bool used[kChannels + 1] = {};
+                  for (const Voice &v : voices_) if (v.active) used[v.chan] = true;
+                  lfo_ += 2 * M_PI * 5.5 * n / rate_;
+                  if (lfo_ > 2 * M_PI) lfo_ -= 2 * M_PI;
+                  for (int c = 0; c <= kChannels; c++) {
+                      Channel &h = chan[c];
+                      if (used[c]) h.tail = rate_ * 4;                // cola de reverb
+                      else if (h.tail <= 0) continue;
+                      else h.tail -= n;
+                      h.pitch = h.bend;
+                      if (h.mod > 0) h.pitch *= std::exp2(h.mod * 0.5f / 12 * (float) std::sin(lfo_));
+                      std::fill(bus_, bus_ + n * 2, 0.f);
+                      if (used[c]) for (Voice &v : voices_)
+                          if (v.active && v.chan == c) renderVoice(v, h, bus_, n);
+                      float g = c == kRhythm ? rhythm.load() : h.mute.load() ? 0.f : h.volume.load() * h.cc * h.expr;
+                      float p = h.pan.load(), l = g * std::min(1.f, 1 - p), r = g * std::min(1.f, 1 + p);
+                      if (c != kRhythm) h.fx.process(bus_, n);
+                      float dl = (l - h.gl) / n, dr = (r - h.gr) / n, top = 0;  // sin saltos de volumen
+                      for (int i = 0; i < n; i++) {
+                          h.gl += dl;
+                          h.gr += dr;
+                          float a = bus_[2 * i] * h.gl, b = bus_[2 * i + 1] * h.gr;
+                          out[2 * i] += a;
+                          out[2 * i + 1] += b;
+                          top = std::max(top, std::fabs(a) + std::fabs(b));
+                      }
+                      h.gl = l;
+                      h.gr = r;
+                      if (top > h.peak.load(std::memory_order_relaxed)) h.peak.store(top, std::memory_order_relaxed);
+                  }
+                  float m = master.load() * 0.5f;
+                  for (int i = 0; i < n * 2; i++) out[i] = std::tanh(out[i] * m);
               }
 
               // Dispara los golpes que tocan ahora. Devuelve si el ritmo esta en marcha.
@@ -160,7 +213,7 @@ jobs:
                   }
                   if (untilStep_ < 0.5) {
                       for (int i = 0; i < pat_.count; i++)
-                          if (pat_.hits[i].step == nextStep_) noteOn(kDrums + pat_.hits[i].note, pat_.hits[i].vel, -1);
+                          if (pat_.hits[i].step == nextStep_) noteOn(kRhythm, pat_.hits[i].note, pat_.hits[i].vel, -1);
                       step.store(nextStep_);
                       double len = 60.0 / std::max(20.f, bpm.load()) / pat_.perBeat * rate_;
                       double sw = swing.load() * 0.34;
@@ -170,16 +223,18 @@ jobs:
                   return true;
               }
 
-              struct Event { int type, note, vel, str; };
+              struct Event { int chan, type, note, vel, str; };
               struct Voice {
                   bool active = false, down = false, releasing = false;
-                  int note = 0, str = -1, region = -1; // region -1: tono sintetico
+                  const Instrument *inst = nullptr;
+                  int chan = 0, note = 0, str = -1, region = -1; // region -1: tono sintetico
                   uint32_t age = 0, event = 0;
                   double pos = 0, step = 0;
                   float gl = 0, gr = 0, env = 1, relMul = 1;
                   int stage = 3, holdLeft = 0;     // 0 ataque, 1 sostenido inicial, 2 caida, 3 estable
                   float eg = 1, egStep = 0;
-                  float re[6], im[6], cr[6], ci[6]; // parciales del tono sintetico
+                  // Parciales del tono sintetico: estado, giro por muestra, frecuencia y caida
+                  float re[6], im[6], cr[6], ci[6], w[6], d[6], tuned = 1;
               };
 
               Voice voices_[kVoices];
@@ -187,9 +242,6 @@ jobs:
               std::atomic<uint32_t> write_{0}, read_{0};
               int rate_ = 48000;
               uint32_t clock_ = 0;
-              bool pedal_ = false;
-              float bend_[kStrings] = {1, 1, 1, 1, 1, 1, 1, 1};
-              std::vector<int> seq_;
               uint32_t event_ = 0, rnd_ = 2463534242u;
 
               void drain() {
@@ -197,16 +249,29 @@ jobs:
                   uint32_t w = write_.load(std::memory_order_acquire);
                   for (; r != w; r++) {
                       const Event &e = queue_[r & (kQueue - 1)];
-                      if (e.type == 1) noteOn(e.note, e.vel, e.str);
-                      else if (e.type == 0) noteOff(e.note, e.str);
-                      else if (e.type == 3) { if (e.str >= 0) bend_[e.str] = std::exp2(e.vel / 1200.f); }
-                      else setPedal(e.vel != 0);
+                      Channel &h = chan[e.chan];
+                      switch (e.type) {
+                          case OFF: noteOff(e.chan, e.note, e.str); break;
+                          case ON: noteOn(e.chan, e.note, e.vel, e.str); break;
+                          case PEDAL: setPedal(e.chan, e.vel != 0); break;
+                          case STRING: if (e.str >= 0) h.str[e.str] = std::exp2(e.vel / 1200.f); break;
+                          case BEND: h.bend = std::exp2(e.vel / 1200.f); break;
+                          case MOD: h.mod = e.vel / 127.f; break;
+                          case VOLUME: h.cc = e.vel / 100.f; break;
+                          case EXPRESSION: h.expr = e.vel / 127.f; break;
+                          case SILENCE:
+                              h.bend = 1;
+                              h.mod = 0;
+                              h.pedal = false;
+                              for (Voice &v : voices_) if (v.active && v.chan == e.chan) fade(v, 0.05f);
+                              break;
+                      }
                   }
                   read_.store(r, std::memory_order_release);
               }
 
               void release(Voice &v) {
-                  fade(v, v.region >= 0 ? regions[v.region].release : 0.25f);
+                  fade(v, v.region >= 0 ? v.inst->regions[v.region].release : 0.25f);
               }
 
               void fade(Voice &v, float t) {
@@ -214,19 +279,19 @@ jobs:
                   v.relMul = std::exp(-6.9f / (std::max(t, 0.01f) * rate_)); // -60 dB en t
               }
 
-              bool oneShot(const Voice &v) const { return v.region >= 0 && regions[v.region].oneShot; }
+              bool oneShot(const Voice &v) const { return v.region >= 0 && v.inst->regions[v.region].oneShot; }
 
-              void noteOff(int note, int str) {
-                  for (Voice &v : voices_) if (v.active && v.down && v.note == note && v.str == str) {
+              void noteOff(int c, int note, int str) {
+                  for (Voice &v : voices_) if (v.active && v.down && v.chan == c && v.note == note && v.str == str) {
                       v.down = false;
-                      if (!pedal_ && !oneShot(v)) release(v);
+                      if (!chan[c].pedal && !oneShot(v)) release(v);
                   }
               }
 
-              void setPedal(bool on) {
-                  pedal_ = on;
+              void setPedal(int c, bool on) {
+                  chan[c].pedal = on;
                   if (!on) for (Voice &v : voices_)
-                      if (v.active && !v.down && !v.releasing && !oneShot(v)) release(v);
+                      if (v.active && v.chan == c && !v.down && !v.releasing && !oneShot(v)) release(v);
               }
 
               Voice &alloc() {
@@ -242,33 +307,38 @@ jobs:
                   return *best;
               }
 
-              void noteOn(int note, int vel, int str) {
-                  noteOff(note, str);
+              void noteOn(int c, int note, int vel, int str) {
+                  noteOff(c, note, str);
+                  Instrument *in = slots_[c].get();
+                  if (!in) return;
                   event_++;
                   if (str >= 0) {
-                      bend_[str] = 1;
-                      for (Voice &v : voices_) if (v.active && v.str == str) fade(v, 0.04f);
+                      chan[c].str[str] = 1;
+                      for (Voice &v : voices_) if (v.active && v.chan == c && v.str == str) fade(v, 0.04f);
                   }
                   rnd_ ^= rnd_ << 13; rnd_ ^= rnd_ >> 17; rnd_ ^= rnd_ << 5;
                   float rnd = (rnd_ >> 8) / 16777216.f;
                   float vg = (vel / 127.f) * (vel / 127.f);
-                  if (note < kDrums && melodic_ == 0) { startTone(note, vg, str); return; }
+                  if (in->tone) { startTone(c, note, vg, str); return; }
+                  const std::vector<Region> &regions = in->regions;
                   for (size_t i = 0; i < regions.size(); i++) {
                       const Region &r = regions[i];
                       if (note < r.lokey || note > r.hikey || vel < r.lovel || vel > r.hivel) continue;
-                      int turn = seq_[i];
-                      seq_[i] = (turn + 1) % std::max(1, r.seqLength);
+                      int turn = in->seq[i];
+                      in->seq[i] = (turn + 1) % std::max(1, r.seqLength);
                       if (r.seqLength > 1 && turn != r.seqPosition - 1) continue;
                       if (rnd < r.lorand || rnd >= r.hirand) continue;
                       if (r.group != 0) for (Voice &o : voices_)
-                          if (o.active && o.event != event_ && o.region >= 0
+                          if (o.active && o.chan == c && o.event != event_ && o.region >= 0
                                   && regions[o.region].offBy == r.group) fade(o, 0.05f);
                       Voice &v = alloc();
+                      v.inst = in;
+                      v.chan = c;
                       v.note = note;
                       v.str = str;
                       float g = r.gain * (1 - r.veltrack + r.veltrack * vg);
                       v.region = (int) i;
-                      v.step = std::pow(2.0, ((note - r.keycenter) * r.keytrack + r.tune) / 12.0) * samples[r.sample].rate / rate_;
+                      v.step = std::pow(2.0, ((note - r.keycenter) * r.keytrack + r.tune) / 12.0) * in->samples[r.sample].rate / rate_;
                       if (r.attack > 0.0005f || r.decay > 0) {
                           v.stage = r.attack > 0.0005f ? 0 : 1;
                           v.eg = v.stage == 0 ? 0.f : 1.f;
@@ -280,9 +350,10 @@ jobs:
                   }
               }
 
-              void startTone(int note, float g, int str) {
+              void startTone(int c, int note, float g, int str) {
                   static const float amp[6] = {1.f, .5f, .28f, .16f, .09f, .05f};
                   Voice &v = alloc();
+                  v.chan = c;
                   v.note = note;
                   v.str = str;
                   v.gl = v.gr = g * 0.45f;
@@ -294,13 +365,24 @@ jobs:
                       double d = std::exp(-6.9 / (t60 * rate_));
                       v.re[k] = fk < rate_ * 0.45 ? amp[k] : 0.f;
                       v.im[k] = 0;
+                      v.w[k] = (float) w;
+                      v.d[k] = (float) d;
                       v.cr[k] = (float) (d * std::cos(w));
                       v.ci[k] = (float) (d * std::sin(w));
                   }
               }
 
-              void renderVoice(Voice &v, float *out, int frames) {
-                  const double step = v.str >= 0 ? v.step * bend_[v.str] : v.step;
+              void renderVoice(Voice &v, const Channel &h, float *out, int frames) {
+                  const float pitch = v.str >= 0 ? h.pitch * h.str[v.str] : h.pitch;
+                  const double step = v.step * pitch;
+                  if (v.region < 0 && pitch != v.tuned) {
+                      v.tuned = pitch;
+                      for (int k = 0; k < 6; k++) {
+                          float w = std::min(v.w[k] * pitch, 3.f);
+                          v.cr[k] = v.d[k] * std::cos(w);
+                          v.ci[k] = v.d[k] * std::sin(w);
+                      }
+                  }
                   for (int i = 0; i < frames; i++) {
                       float l, r;
                       if (v.region < 0) {
@@ -314,8 +396,8 @@ jobs:
                           r = l;
                           if (std::fabs(v.re[0]) + std::fabs(v.im[0]) < 1e-4f) { v.active = false; return; }
                       } else {
-                          const Region &g = regions[v.region];
-                          const Sample &s = samples[g.sample];
+                          const Region &g = v.inst->regions[v.region];
+                          const Sample &s = v.inst->samples[g.sample];
                           if (g.loopEnd > g.loopStart && v.pos >= g.loopEnd)
                               v.pos = g.loopStart + std::fmod(v.pos - g.loopStart, (double) (g.loopEnd - g.loopStart));
                           int a = (int) v.pos;
@@ -328,7 +410,7 @@ jobs:
                           v.pos += step;
                       }
                       if (v.stage != 3) {
-                          const Region &g = regions[v.region];
+                          const Region &g = v.inst->regions[v.region];
                           if (v.stage == 0) {
                               v.eg += v.egStep;
                               if (v.eg >= 1) { v.eg = 1; v.stage = 1; }
@@ -623,6 +705,7 @@ jobs:
           public:
               Synth synth;
               Recorder recorder;
+              std::unique_ptr<Instrument> staging;       // el que se esta cargando
 
               int rate() {
                   std::lock_guard<std::mutex> g(lock_);
@@ -700,10 +783,20 @@ jobs:
           FN(jboolean, nStart)(JNIEnv *, jclass) { return engine()->start(); }
           FN(void, nStop)(JNIEnv *, jclass) { engine()->stop(); }
           FN(jint, nBurst)(JNIEnv *, jclass) { return engine()->burst(); }
-          FN(jint, nVersion)(JNIEnv *, jclass) { return 3; }
-          FN(void, nClear)(JNIEnv *, jclass) { engine()->synth.clear(); } // con el audio detenido
-          FN(void, nEvent)(JNIEnv *, jclass, jint type, jint note, jint vel, jint str) {
-              engine()->synth.push(type, note, vel, str);
+          FN(jint, nVersion)(JNIEnv *, jclass) { return 4; }
+          // Cargar: nBegin, nAddSample/nAddRegion..., nCommit
+          FN(void, nBegin)(JNIEnv *, jclass) { engine()->staging = std::make_unique<Instrument>(); }
+          FN(void, nCommit)(JNIEnv *, jclass, jint chan, jboolean tone) {
+              if (chan < 0 || chan > Synth::kRhythm || !engine()->staging) return;
+              engine()->staging->tone = tone;
+              engine()->synth.publish(chan, std::move(engine()->staging));
+          }
+          FN(void, nRemove)(JNIEnv *, jclass, jint chan) {
+              engine()->staging.reset();
+              if (chan >= 0 && chan <= Synth::kRhythm) engine()->synth.publish(chan, nullptr);
+          }
+          FN(void, nEvent)(JNIEnv *, jclass, jint chan, jint type, jint note, jint vel, jint str) {
+              engine()->synth.push(chan, type, note, vel, str);
           }
           FN(jint, nAddSample)(JNIEnv *env, jclass, jshortArray data, jint channels, jint rate) {
               try {
@@ -714,8 +807,8 @@ jobs:
                   s.channels = channels;
                   s.rate = rate;
                   s.frames = n / channels;
-                  engine()->synth.samples.push_back(std::move(s));
-                  return (jint) engine()->synth.samples.size() - 1;
+                  engine()->staging->samples.push_back(std::move(s));
+                  return (jint) engine()->staging->samples.size() - 1;
               } catch (const std::bad_alloc &) {
                   return -1;
               }
@@ -733,17 +826,28 @@ jobs:
               r.gain = f[0]; r.pan = f[1]; r.release = f[2]; r.lorand = f[3];
               r.hirand = f[4]; r.veltrack = f[5]; r.keytrack = f[6]; r.tune = f[7];
               r.attack = f[8]; r.hold = f[9]; r.decay = f[10]; r.sustain = f[11];
-              engine()->synth.addRegion(r);
+              engine()->staging->add(r);
           }
-          // 0..6: efectos; 7 volumen general, 8 instrumento, 9 ritmo, 10 pulsos por minuto, 11 swing
+          // 7 volumen general, 9 ritmo, 10 pulsos por minuto, 11 swing
           FN(void, nParam)(JNIEnv *, jclass, jint id, jfloat v) {
               Synth &s = engine()->synth;
-              if (id >= 0 && id < Effects::COUNT) s.fx.param[id].store(v);
-              else if (id == 7) s.master.store(v);
-              else if (id == 8) s.instrument.store(v);
+              if (id == 7) s.master.store(v);
               else if (id == 9) s.rhythm.store(v);
               else if (id == 10) s.bpm.store(v);
               else if (id == 11) s.swing.store(v);
+          }
+          // 0..6: efectos; 7 volumen, 8 paneo (-1..1), 9 silencio
+          FN(void, nChannel)(JNIEnv *, jclass, jint chan, jint id, jfloat v) {
+              if (chan < 0 || chan >= Synth::kChannels) return;
+              Synth::Channel &c = engine()->synth.chan[chan];
+              if (id >= 0 && id < Effects::COUNT) c.fx.param[id].store(v);
+              else if (id == 7) c.volume.store(v);
+              else if (id == 8) c.pan.store(v);
+              else if (id == 9) c.mute.store(v > 0);
+          }
+          // Nivel maximo desde la ultima consulta
+          FN(jfloat, nPeak)(JNIEnv *, jclass, jint chan) {
+              return chan < 0 || chan > Synth::kRhythm ? 0 : engine()->synth.chan[chan].peak.exchange(0.f);
           }
           // hits: paso, nota, fuerza, paso, nota, fuerza...
           FN(void, nPattern)(JNIEnv *env, jclass, jintArray hits, jint steps, jint perBeat) {
@@ -786,6 +890,6 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: jniLibs-v3
+          name: jniLibs-v4
           path: jniLibs
           if-no-files-found: error
