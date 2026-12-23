@@ -86,6 +86,7 @@ jobs:
               };
               Channel chan[kChannels + 1];
               std::atomic<float> master{1.f}, rhythm{1.f}, bpm{100.f}, swing{0.f};
+              MasterEq eq;
               std::atomic<bool> playing{false};
               std::atomic<int> step{-1};           // paso que suena, para la pantalla
 
@@ -102,6 +103,7 @@ jobs:
               // Con el audio detenido
               void setRate(int r) {
                   rate_ = r;
+                  eq.setRate(r);
                   for (int c = 0; c < kChannels; c++) chan[c].fx.setRate(r);
               }
 
@@ -207,6 +209,7 @@ jobs:
                       h.gr = r;
                       if (top > h.peak.load(std::memory_order_relaxed)) h.peak.store(top, std::memory_order_relaxed);
                   }
+                  eq.process(out, n);
                   float m = master.load() * 0.5f;
                   for (int i = 0; i < n * 2; i++) out[i] = std::tanh(out[i] * m);
               }
@@ -515,6 +518,56 @@ jobs:
                   z1[ch] = b1 * x - a1 * y + z2[ch];
                   z2[ch] = b2 * x - a2 * y;
                   return y;
+              }
+          };
+
+          // Ecualizador general: 9 bandas de una octava, en dB.
+          // Filtro de estado variable: se puede mover mientras suena sin saltos.
+          class MasterEq {
+          public:
+              static constexpr int kBands = 9;
+              std::atomic<float> gain[kBands];
+
+              MasterEq() { for (auto &g : gain) g.store(0.f); }
+
+              void setRate(int rate) {
+                  rate_ = (float) rate;
+                  for (Band &b : bands_) b = Band();
+              }
+
+              void process(float *x, int frames) {                    // de a 16, para mover suave
+                  for (int k = 0; k < frames; k += 16) part(x + k * 2, std::min(16, frames - k));
+              }
+
+          private:
+              struct Band { float db = 0, a1 = 0, a2 = 0, a3 = 0, m = 0, s[2][2] = {}; };
+              float rate_ = 48000;
+              Band bands_[kBands];
+
+              void part(float *x, int frames) {
+                  for (int i = 0; i < kBands; i++) {
+                      Band &b = bands_[i];
+                      float want = gain[i].load(std::memory_order_relaxed);
+                      if (want == 0 && b.db == 0) continue;
+                      if (want != b.db) {                             // de a poco
+                          b.db += std::max(-0.12f, std::min(0.12f, want - b.db));
+                          if (std::fabs(want - b.db) < 0.01f) b.db = want;
+                          float A = std::pow(10.f, b.db / 40), f = std::min(62.5f * (float) (1 << i), rate_ * 0.45f);
+                          float g = std::tan((float) M_PI * f / rate_), k = 1 / (1.41f * A);
+                          b.a1 = 1 / (1 + g * (g + k));
+                          b.a2 = g * b.a1;
+                          b.a3 = g * b.a2;
+                          b.m = k * (A * A - 1);
+                      }
+                      for (int n = 0; n < frames * 2; n++) {
+                          float *s = b.s[n & 1], in = x[n] + 1e-20f, d = in - s[1];
+                          float v1 = b.a1 * s[0] + b.a2 * d, v2 = s[1] + b.a2 * s[0] + b.a3 * d;
+                          s[0] = 2 * v1 - s[0];
+                          s[1] = 2 * v2 - s[1];
+                          x[n] = in + b.m * v1;
+                      }
+                      if (b.db == 0) for (auto &s : b.s) s[0] = s[1] = 0;   // plana: ya no suma nada
+                  }
               }
           };
 
@@ -828,7 +881,7 @@ jobs:
           FN(jboolean, nStart)(JNIEnv *, jclass) { return engine()->start(); }
           FN(void, nStop)(JNIEnv *, jclass) { engine()->stop(); }
           FN(jint, nBurst)(JNIEnv *, jclass) { return engine()->burst(); }
-          FN(jint, nVersion)(JNIEnv *, jclass) { return 6; }
+          FN(jint, nVersion)(JNIEnv *, jclass) { return 7; }
           // Cargar: nBegin, nAddSample/nAddRegion..., nCommit
           FN(void, nBegin)(JNIEnv *, jclass) { engine()->staging = std::make_shared<Instrument>(); }
           FN(void, nCommit)(JNIEnv *, jclass, jint chan, jboolean tone) {
@@ -877,13 +930,14 @@ jobs:
               r.untilRelease = i[13] != 0; r.onRelease = i[14] != 0; r.rtDecay = f[12];
               engine()->staging->add(r);
           }
-          // 7 volumen general, 9 ritmo, 10 pulsos por minuto, 11 swing
+          // 7 volumen general, 9 ritmo, 10 pulsos por minuto, 11 swing, 20..28 ecualizador general en dB
           FN(void, nParam)(JNIEnv *, jclass, jint id, jfloat v) {
               Synth &s = engine()->synth;
               if (id == 7) s.master.store(v);
               else if (id == 9) s.rhythm.store(v);
               else if (id == 10) s.bpm.store(v);
               else if (id == 11) s.swing.store(v);
+              else if (id >= 20 && id < 20 + MasterEq::kBands) s.eq.gain[id - 20].store(std::max(-18.f, std::min(18.f, v)));
           }
           // 0..6: efectos; 7 volumen, 8 paneo (-1..1), 9 silencio, 10 release en segundos (0: el propio)
           FN(void, nChannel)(JNIEnv *, jclass, jint chan, jint id, jfloat v) {
@@ -940,6 +994,6 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: jniLibs-v6
+          name: jniLibs-v7
           path: jniLibs
           if-no-files-found: error
