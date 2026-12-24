@@ -89,6 +89,28 @@ jobs:
               float get(int id) const { return p[id].load(std::memory_order_relaxed); }
           };
 
+          // Filtro de un sonido: cada nota tiene el suyo. Intensidades en octavas, tiempos en segundos.
+          struct FilterControl {
+              enum { TYPE, CUTOFF, RESONANCE, KEY, EG, EG_VEL, VEL, TOUCH, ATTACK, DECAY, SUSTAIN, RELEASE,
+                  SHAPE, RATE, ALWAYS, WHEEL, COUNT };
+              enum { OFF, LOW12, LOW24, HIGH12, HIGH24, BAND, REJECT };
+              std::atomic<float> p[COUNT];
+              std::atomic<float> cut{0.f}, res{0.f};   // perillas del teclado (CC74 y CC71), -1..1
+
+              FilterControl() {
+                  for (auto &v : p) v.store(0.f);
+                  p[CUTOFF].store(2000.f);
+                  p[SUSTAIN].store(1.f);
+                  p[RATE].store(1.f);
+              }
+              void set(int id, float v) {
+                  static const float lo[COUNT] = {0, 20, 0, -2, -10, 0, 0, -10, 0, 0, 0, 0, 0, 0.02f, 0, 0};
+                  static const float hi[COUNT] = {6, 20000, 1, 2, 10, 1, 10, 10, 20, 20, 1, 20, 4, 30, 10, 10};
+                  if (v == v) p[id].store(std::max(lo[id], std::min(hi[id], v)));
+              }
+              float get(int id) const { return p[id].load(std::memory_order_relaxed); }
+          };
+
           class Synth {
           public:
               static constexpr int kChannels = 96;     // 0..15 canales, resto banco de sonidos
@@ -99,6 +121,7 @@ jobs:
                   MasterEq eq;                         // ecualizador propio del sonido
                   Compressor comp;
                   PitchControl tone;
+                  FilterControl filter;
                   std::atomic<float> volume{1.f}, pan{0.f}, peak{0.f};
                   std::atomic<bool> mute{false};
                   std::atomic<float> release{0.f};     // segundos; 0: el del instrumento
@@ -108,6 +131,8 @@ jobs:
                   float modNow = 0, touchNow = 0, swNow = 0;       // los controles, suavizados
                   double phase = 0;                    // vibrato
                   float lfo = 0, chance = 0;
+                  double phase2 = 0;                   // LFO del filtro
+                  float lfo2 = 0, chance2 = 0, cutNow = 11, resNow = 0;   // corte en octavas sobre 1 Hz
                   int last = -1;                       // ultima nota, para el portamento
                   struct Key { int note, vel; } keys[16];
                   int held = 0;                        // teclas puestas, en mono
@@ -203,8 +228,9 @@ jobs:
               std::shared_ptr<Instrument> slots_[kChannels + 1];
               uint64_t now_ = 0;                       // muestras desde el inicio
               std::mutex slotLock_;
+              struct Cell { float k = 1, a1 = 1, a2 = 0, a3 = 0, s[2][2] = {}; };
               struct Voice;
-              float glide_ = 0, glideStep_ = 0;        // de la nota que empieza
+              float force_ = 1, glide_ = 0, glideStep_ = 0;        // de la nota que empieza
               Pattern pat_, nextPat_;
               std::mutex patLock_;
               bool newPat_ = false;
@@ -222,6 +248,7 @@ jobs:
                       else if (h.tail <= 0) continue;
                       else h.tail -= n;
                       vibrato(h, n);
+                      if (h.filter.get(FilterControl::TYPE) >= 1) sweep(h, n);
                       std::fill(bus_, bus_ + n * 2, 0.f);
                       if (used[c]) for (Voice &v : voices_)
                           if (v.active && v.chan == c) renderVoice(v, h, bus_, n);
@@ -258,19 +285,77 @@ jobs:
                   follow(h.modNow, h.mod);
                   follow(h.touchNow, t.touch.load(std::memory_order_relaxed));
                   follow(h.swNow, t.sw.load(std::memory_order_relaxed));
-                  h.phase += (double) t.get(PitchControl::RATE) * n / rate_;
-                  if (h.phase >= 1) {
-                      h.phase -= std::floor(h.phase);
+                  h.lfo = wave(h.phase, h.chance, t.get(PitchControl::RATE), (int) t.get(PitchControl::SHAPE), n);
+              }
+
+              float wave(double &phase, float &chance, float hz, int shape, int n) {
+                  phase += (double) hz * n / rate_;
+                  if (phase >= 1) {
+                      phase -= std::floor(phase);
                       rnd_ ^= rnd_ << 13; rnd_ ^= rnd_ >> 17; rnd_ ^= rnd_ << 5;
-                      h.chance = (rnd_ >> 8) / 8388608.f - 1;
+                      chance = (rnd_ >> 8) / 8388608.f - 1;
                   }
-                  const float x = (float) h.phase;
-                  switch ((int) t.get(PitchControl::SHAPE)) {
-                      case 0: h.lfo = std::sin(2 * (float) M_PI * x); break;
-                      case 1: h.lfo = x < 0.25f ? 4 * x : x < 0.75f ? 2 - 4 * x : 4 * x - 4; break;
-                      case 2: h.lfo = x < 0.5f ? 1.f : -1.f; break;
-                      case 3: h.lfo = 1 - 2 * x; break;
-                      default: h.lfo = h.chance; break;
+                  const float x = (float) phase;
+                  switch (shape) {
+                      case 0: return std::sin(2 * (float) M_PI * x);
+                      case 1: return x < 0.25f ? 4 * x : x < 0.75f ? 2 - 4 * x : 4 * x - 4;
+                      case 2: return x < 0.5f ? 1.f : -1.f;
+                      case 3: return 1 - 2 * x;
+                      default: return chance;
+                  }
+              }
+
+              // Lo del filtro que comparten las notas de un canal
+              void sweep(Channel &h, int n) {
+                  typedef FilterControl F;
+                  const F &f = h.filter;
+                  follow(h.cutNow, std::log2(f.get(F::CUTOFF)) + 5 * f.cut.load(std::memory_order_relaxed));
+                  follow(h.resNow, std::max(0.f, std::min(1.f, f.get(F::RESONANCE) + f.res.load(std::memory_order_relaxed))));
+                  h.lfo2 = wave(h.phase2, h.chance2, f.get(F::RATE), (int) f.get(F::SHAPE), n);
+              }
+
+              // Coeficientes de una nota para las 16 muestras siguientes; age: muestras desde que empezo
+              void tune(Voice &v, const Channel &h, int type, float age) {
+                  typedef FilterControl F;
+                  const F &f = h.filter;
+                  float oct = h.cutNow + (v.note - 60) / 12.f * f.get(F::KEY) + (v.force - 1) * f.get(F::VEL)
+                          + h.touchNow * f.get(F::TOUCH) + h.lfo2 * (f.get(F::ALWAYS) + h.modNow * f.get(F::WHEEL));
+                  const float amount = f.get(F::EG);
+                  if (amount != 0) {
+                      const float t = age / rate_, a = f.get(F::ATTACK), d = f.get(F::DECAY), s = f.get(F::SUSTAIN);
+                      float level = t < a ? t / a : d > 0 ? s + (1 - s) * std::exp(-4 * (t - a) / d) : s;
+                      if (v.releasing) {
+                          if (v.after == 0) v.level = level;           // cae desde donde estaba
+                          const float r = f.get(F::RELEASE);
+                          level = r > 0 ? v.level * std::exp(-4 * v.after / (r * rate_)) : 0.f;
+                          v.after += 16;
+                      }
+                      oct += amount * level * (1 - f.get(F::EG_VEL) * (1 - v.force));
+                  }
+                  const float hz = std::min(std::exp2(std::max(4.3f, std::min(14.4f, oct))), rate_ * 0.45f);
+                  const float g = std::tan((float) M_PI * hz / rate_), q = h.resNow;
+                  const bool two = type == F::LOW24 || type == F::HIGH24;
+                  const float k[2] = {two ? 0.765f + (0.07f - 0.765f) * q : 1.414f + (0.07f - 1.414f) * q, 1.848f};
+                  for (int i = 0; i <= two; i++) {
+                      Cell &c = v.cell[i];
+                      c.k = k[i];
+                      c.a1 = 1 / (1 + g * (g + c.k));
+                      c.a2 = g * c.a1;
+                      c.a3 = g * c.a2;
+                  }
+              }
+
+              static float filter(Cell &c, float in, int ch, int type) {
+                  typedef FilterControl F;
+                  float *s = c.s[ch], d = in - s[1] + 1e-20f;
+                  const float band = c.a1 * s[0] + c.a2 * d, low = s[1] + c.a2 * s[0] + c.a3 * d;
+                  s[0] = 2 * band - s[0];
+                  s[1] = 2 * low - s[1];
+                  switch (type) {
+                      case F::LOW12: case F::LOW24: return low;
+                      case F::HIGH12: case F::HIGH24: return in - c.k * band - low;
+                      case F::BAND: return c.k * band;
+                      default: return in - c.k * band;
                   }
               }
 
@@ -340,6 +425,8 @@ jobs:
                   float glide = 0, glideStep = 0;  // portamento: teclas que faltan, y cuantas por muestra
                   float gone = 0;                  // muestras desde que se solto
                   bool tail = false;               // muestra de tecla soltada
+                  float force = 1, level = 0, after = 0;   // para el filtro: fuerza y su envolvente al soltar
+                  Cell cell[2];
                   int stage = 3, holdLeft = 0;     // 0 ataque, 1 sostenido inicial, 2 caida, 3 estable
                   float eg = 1, egStep = 0;
                   // Parciales del tono sintetico: estado, giro por muestra, frecuencia y caida
@@ -376,6 +463,8 @@ jobs:
                               h.held = 0;
                               h.tone.touch.store(0.f);
                               h.tone.sw.store(0.f);
+                              h.filter.cut.store(0.f);
+                              h.filter.res.store(0.f);
                               for (Voice &v : voices_) if (v.active && v.chan == e.chan) fade(v, 0.05f);
                               break;
                       }
@@ -475,6 +564,7 @@ jobs:
                   best->age = clock_++;
                   best->event = event_;
                   best->born = now_;
+                  best->force = force_;
                   return *best;
               }
 
@@ -506,6 +596,7 @@ jobs:
                   rnd_ ^= rnd_ << 13; rnd_ ^= rnd_ >> 17; rnd_ ^= rnd_ << 5;
                   float rnd = (rnd_ >> 8) / 16777216.f;
                   float vg = (vel / 127.f) * (vel / 127.f);
+                  force_ = vel / 127.f;
                   if (in->tone) { startTone(c, note, vg, str); return; }
                   const std::vector<Region> &regions = in->regions;
                   for (size_t i = 0; i < regions.size(); i++) {
@@ -572,6 +663,10 @@ jobs:
               void renderVoice(Voice &v, const Channel &h, float *out, int frames) {
                   const float pitch = tuning(v, h, frames) * (v.str >= 0 ? h.str[v.str] : 1.f);
                   const double step = v.step * pitch;
+                  const int type = (int) h.filter.get(FilterControl::TYPE);
+                  const bool two = type == FilterControl::LOW24 || type == FilterControl::HIGH24;
+                  const bool stereo = v.region >= 0 && v.inst->samples[v.inst->regions[v.region].sample].channels > 1;
+                  const float age = (float) (now_ - v.born) - frames, trim = 1 / (1 + h.resNow);
                   if (v.region < 0 && pitch != v.tuned) {
                       v.tuned = pitch;
                       for (int k = 0; k < 6; k++) {
@@ -605,6 +700,16 @@ jobs:
                           l = k * (p[0] + t * (p[s.channels] - p[0]));
                           r = s.channels > 1 ? k * (p[1] + t * (p[s.channels + 1] - p[1])) : l;
                           v.pos += step;
+                      }
+                      if (type > 0) {
+                          if ((i & 15) == 0) tune(v, h, type, std::max(0.f, age + i));
+                          l = filter(v.cell[0], l, 0, type) * trim;
+                          if (two) l = filter(v.cell[1], l, 0, type);
+                          if (!stereo) r = l;
+                          else {
+                              r = filter(v.cell[0], r, 1, type) * trim;
+                              if (two) r = filter(v.cell[1], r, 1, type);
+                          }
                       }
                       if (v.stage != 3) {
                           const Region &g = v.inst->regions[v.region];
@@ -1141,7 +1246,7 @@ jobs:
           FN(jboolean, nStart)(JNIEnv *, jclass) { return engine()->start(); }
           FN(void, nStop)(JNIEnv *, jclass) { engine()->stop(); }
           FN(jint, nBurst)(JNIEnv *, jclass) { return engine()->burst(); }
-          FN(jint, nVersion)(JNIEnv *, jclass) { return 10; }
+          FN(jint, nVersion)(JNIEnv *, jclass) { return 11; }
           // Cargar: nBegin, nAddSample/nAddRegion..., nCommit
           FN(void, nBegin)(JNIEnv *, jclass) { engine()->staging = std::make_shared<Instrument>(); }
           FN(void, nCommit)(JNIEnv *, jclass, jint chan, jboolean tone) {
@@ -1204,7 +1309,8 @@ jobs:
           }
           // 0..6: efectos; 7 volumen, 8 paneo (-1..1), 9 silencio, 10 release en segundos (0: el propio),
           // 20..28 ecualizador del canal en dB, 30..41 su compresor,
-          // 60..75 control de pitch, 80 after touch, 81 SW1
+          // 60..75 control de pitch, 80 after touch, 81 SW1,
+          // 100..115 filtro, 120 y 121 sus perillas (corte y resonancia)
           FN(void, nChannel)(JNIEnv *, jclass, jint chan, jint id, jfloat v) {
               if (chan < 0 || chan >= Synth::kChannels) return;
               Synth::Channel &c = engine()->synth.chan[chan];
@@ -1218,6 +1324,9 @@ jobs:
               else if (id >= 60 && id < 60 + PitchControl::COUNT) c.tone.set(id - 60, v);
               else if (id == 80) c.tone.touch.store(v);
               else if (id == 81) c.tone.sw.store(v);
+              else if (id >= 100 && id < 100 + FilterControl::COUNT) c.filter.set(id - 100, v);
+              else if (id == 120) c.filter.cut.store(v);
+              else if (id == 121) c.filter.res.store(v);
           }
           // Medidores del compresor; canal -1: la mezcla. 0 entrada, 1 salida, 2 dB que baja
           FN(jfloat, nMeter)(JNIEnv *, jclass, jint chan, jint which) {
@@ -1271,6 +1380,6 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: jniLibs-v10
+          name: jniLibs-v11
           path: jniLibs
           if-no-files-found: error
