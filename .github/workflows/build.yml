@@ -111,6 +111,26 @@ jobs:
               float get(int id) const { return p[id].load(std::memory_order_relaxed); }
           };
 
+          // Volumen de un sonido: envolvente propia, fuerza, tremolo y paneo. Tiempos en segundos.
+          struct AmpControl {
+              enum { OWN, VEL, KEY, TOUCH, ATTACK, DECAY, SUSTAIN, RELEASE, SHAPE, RATE, ALWAYS, WHEEL,
+                  PAN, PAN_RATE, PAN_KEY, PAN_RANDOM, COUNT };
+              std::atomic<float> p[COUNT];
+
+              AmpControl() {
+                  for (auto &v : p) v.store(0.f);
+                  p[SUSTAIN].store(1.f);
+                  p[RATE].store(5.f);
+                  p[PAN_RATE].store(1.f);
+              }
+              void set(int id, float v) {
+                  static const float lo[COUNT] = {0, -1, -12, -24, 0, 0, 0, 0, 0, 0.02f, 0, 0, 0, 0.02f, -1, 0};
+                  static const float hi[COUNT] = {1, 1, 12, 24, 20, 30, 1, 30, 4, 30, 1, 1, 1, 30, 1, 1};
+                  if (v == v) p[id].store(std::max(lo[id], std::min(hi[id], v)));
+              }
+              float get(int id) const { return p[id].load(std::memory_order_relaxed); }
+          };
+
           class Synth {
           public:
               static constexpr int kChannels = 96;     // 0..15 canales, resto banco de sonidos
@@ -122,6 +142,7 @@ jobs:
                   Compressor comp;
                   PitchControl tone;
                   FilterControl filter;
+                  AmpControl amp;
                   std::atomic<float> volume{1.f}, pan{0.f}, peak{0.f};
                   std::atomic<bool> mute{false};
                   std::atomic<float> release{0.f};     // segundos; 0: el del instrumento
@@ -132,6 +153,8 @@ jobs:
                   double phase = 0;                    // vibrato
                   float lfo = 0, chance = 0;
                   double phase2 = 0;                   // LFO del filtro
+                  double phase3 = 0, phase4 = 0;       // tremolo y paneo
+                  float chance3 = 0, chance4 = 0, tl = 1, tr = 1;
                   float lfo2 = 0, chance2 = 0, cutNow = 11, resNow = 0;   // corte en octavas sobre 1 Hz
                   int last = -1;                       // ultima nota, para el portamento
                   struct Key { int note, vel; } keys[16];
@@ -230,7 +253,7 @@ jobs:
               std::mutex slotLock_;
               struct Cell { float k = 1, a1 = 1, a2 = 0, a3 = 0, s[2][2] = {}; };
               struct Voice;
-              float force_ = 1, glide_ = 0, glideStep_ = 0;        // de la nota que empieza
+              float side_ = 0, force_ = 1, glide_ = 0, glideStep_ = 0;        // de la nota que empieza
               Pattern pat_, nextPat_;
               std::mutex patLock_;
               bool newPat_ = false;
@@ -254,7 +277,7 @@ jobs:
                           if (v.active && v.chan == c) renderVoice(v, h, bus_, n);
                       float g = c == kRhythm ? rhythm.load() : h.mute.load() ? 0.f : h.volume.load() * h.cc * h.expr;
                       float p = h.pan.load(), l = g * std::min(1.f, 1 - p), r = g * std::min(1.f, 1 + p);
-                      if (c != kRhythm) { h.comp.process(bus_, n); h.fx.process(bus_, n); h.eq.process(bus_, n); }
+                      if (c != kRhythm) { tremolo(h, n); h.comp.process(bus_, n); h.fx.process(bus_, n); h.eq.process(bus_, n); }
                       float dl = (l - h.gl) / n, dr = (r - h.gr) / n, top = 0;  // sin saltos de volumen
                       for (int i = 0; i < n; i++) {
                           h.gl += dl;
@@ -303,6 +326,57 @@ jobs:
                       case 3: return 1 - 2 * x;
                       default: return chance;
                   }
+              }
+
+              // Tremolo, paneo automatico y after touch, sobre todo el canal
+              void tremolo(Channel &h, int n) {
+                  typedef AmpControl A;
+                  const A &a = h.amp;
+                  const float depth = std::min(1.f, a.get(A::ALWAYS) + h.modNow * a.get(A::WHEEL)), side = a.get(A::PAN);
+                  const float push = h.touchNow * a.get(A::TOUCH);
+                  const float x = wave(h.phase3, h.chance3, a.get(A::RATE), (int) a.get(A::SHAPE), n);
+                  const float y = wave(h.phase4, h.chance4, a.get(A::PAN_RATE), 0, n) * side;
+                  float g = 1 - depth * (0.5f - 0.5f * x);
+                  if (push != 0) g *= std::pow(10.f, push / 20);
+                  const float l = g * std::min(1.f, 1 - y), r = g * std::min(1.f, 1 + y);
+                  if (l == 1 && r == 1 && h.tl == 1 && h.tr == 1) return;
+                  const float dl = (l - h.tl) / n, dr = (r - h.tr) / n;
+                  for (int i = 0; i < n; i++) {
+                      bus_[2 * i] *= h.tl += dl;
+                      bus_[2 * i + 1] *= h.tr += dr;
+                  }
+                  h.tl = l;
+                  h.tr = r;
+              }
+
+              // Envolvente propia: nivel a los t segundos de empezar
+              static float envelope(const AmpControl &a, float t) {
+                  typedef AmpControl A;
+                  const float at = a.get(A::ATTACK), de = a.get(A::DECAY), su = a.get(A::SUSTAIN);
+                  if (t < at) return t / at;
+                  return de > 0 ? su + (1 - su) * std::exp(-4 * (t - at) / de) : su;
+              }
+
+              // Lo que Amp decide al empezar una nota: fuerza, altura, paneo y envolvente
+              void amplify(Voice &v, int c) {
+                  typedef AmpControl A;
+                  const A &a = chan[c].amp;
+                  float g = std::pow(10.f, a.get(A::KEY) * (v.note - 60) / 240.f), p = a.get(A::PAN_KEY) * (v.note - 60) / 48.f;
+                  p = std::max(-1.f, std::min(1.f, p + a.get(A::PAN_RANDOM) * side_));
+                  v.gl *= g * std::min(1.f, 1 - p);
+                  v.gr *= g * std::min(1.f, 1 + p);
+                  if (v.tail || a.get(A::OWN) < 0.5f) return;
+                  v.own = true;                                       // en lugar de la del soundfont
+                  v.stage = 3;
+                  v.eg = 1;
+                  v.amp = a.get(A::ATTACK) > 0 ? 0.f : 1.f;
+              }
+
+              // Cuanto pesa la fuerza: -1 todas iguales, 0 como el soundfont, 1 mucho contraste
+              float weight(int c, float track, float vg) const {
+                  const float a = chan[c].amp.get(AmpControl::VEL);
+                  if (a == 0) return 1 - track + track * vg;
+                  return a < 0 ? 1 - track + track * std::pow(vg, 1 + a) : (1 - track + track * vg) * std::pow(vg, a);
               }
 
               // Lo del filtro que comparten las notas de un canal
@@ -427,6 +501,8 @@ jobs:
                   bool tail = false;               // muestra de tecla soltada
                   float force = 1, level = 0, after = 0;   // para el filtro: fuerza y su envolvente al soltar
                   Cell cell[2];
+                  bool own = false;                // con la envolvente de Amp
+                  float amp = 1, ampStep = 0;
                   int stage = 3, holdLeft = 0;     // 0 ataque, 1 sostenido inicial, 2 caida, 3 estable
                   float eg = 1, egStep = 0;
                   // Parciales del tono sintetico: estado, giro por muestra, frecuencia y caida
@@ -477,6 +553,7 @@ jobs:
                   float t = v.region >= 0 ? v.inst->regions[v.region].release : 0.4f;
                   // Muchos soundfonts cortan en seco; en las cuerdas de la pantalla eso si se busca
                   if (v.str < 0) t = std::max(t, 0.4f);
+                  if (v.own) { fade(v, chan[v.chan].amp.get(AmpControl::RELEASE)); return; }
                   fade(v, own > 0 ? own : t);
               }
 
@@ -597,6 +674,7 @@ jobs:
                   float rnd = (rnd_ >> 8) / 16777216.f;
                   float vg = (vel / 127.f) * (vel / 127.f);
                   force_ = vel / 127.f;
+                  side_ = rnd * 2 - 1;
                   if (in->tone) { startTone(c, note, vg, str); return; }
                   const std::vector<Region> &regions = in->regions;
                   for (size_t i = 0; i < regions.size(); i++) {
@@ -620,7 +698,7 @@ jobs:
                       v.tail = released;
                       v.glide = released ? 0.f : glide_;
                       v.glideStep = glideStep_;
-                      float g = r.gain * (1 - r.veltrack + r.veltrack * vg);
+                      float g = r.gain * weight(c, r.veltrack, vg);
                       if (released) g *= std::pow(10.f, -r.rtDecay * (float) (now_ - born) / rate_ / 20);
                       v.region = (int) i;
                       v.step = std::pow(2.0, ((note - r.keycenter) * r.keytrack + r.tune) / 12.0) * in->samples[r.sample].rate / rate_;
@@ -632,6 +710,7 @@ jobs:
                       }
                       v.gl = g * std::min(1.f, 1.f - r.pan);
                       v.gr = g * std::min(1.f, 1.f + r.pan);
+                      amplify(v, c);
                   }
               }
 
@@ -644,7 +723,8 @@ jobs:
                   v.vel = 1;
                   v.glide = glide_;
                   v.glideStep = glideStep_;
-                  v.gl = v.gr = g * 0.45f;
+                  v.gl = v.gr = weight(c, 1, g) * 0.45f;
+                  amplify(v, c);
                   double f = 440.0 * std::pow(2.0, (note - 69) / 12.0);
                   for (int k = 0; k < 6; k++) {
                       double fk = f * (k + 1) * std::sqrt(1 + 0.0004 * (k + 1) * (k + 1));
@@ -726,6 +806,21 @@ jobs:
                               if (v.eg <= g.sustain) { v.eg = g.sustain; v.stage = 3; }
                               if (v.eg < 0.0005f) { v.active = false; return; }
                           }
+                      }
+                      if (v.own) {
+                          if ((i & 15) == 0) {
+                              const AmpControl &a = h.amp;
+                              const float t = (std::max(0.f, age + i) + 16) / rate_, de = a.get(AmpControl::DECAY);
+                              // Al soltar se queda en su nivel y baja con el release
+                              v.ampStep = v.releasing ? 0.f : (envelope(a, t) - v.amp) / 16;
+                              if (!v.releasing && a.get(AmpControl::SUSTAIN) == 0 && t > a.get(AmpControl::ATTACK) + 2.5f * de) {
+                                  v.active = false;                   // ya no se oye
+                                  return;
+                              }
+                          }
+                          v.amp += v.ampStep;
+                          l *= v.amp;
+                          r *= v.amp;
                       }
                       out[2 * i] += l * v.gl * v.env * v.eg;
                       out[2 * i + 1] += r * v.gr * v.env * v.eg;
@@ -1246,7 +1341,7 @@ jobs:
           FN(jboolean, nStart)(JNIEnv *, jclass) { return engine()->start(); }
           FN(void, nStop)(JNIEnv *, jclass) { engine()->stop(); }
           FN(jint, nBurst)(JNIEnv *, jclass) { return engine()->burst(); }
-          FN(jint, nVersion)(JNIEnv *, jclass) { return 11; }
+          FN(jint, nVersion)(JNIEnv *, jclass) { return 12; }
           // Cargar: nBegin, nAddSample/nAddRegion..., nCommit
           FN(void, nBegin)(JNIEnv *, jclass) { engine()->staging = std::make_shared<Instrument>(); }
           FN(void, nCommit)(JNIEnv *, jclass, jint chan, jboolean tone) {
@@ -1310,7 +1405,8 @@ jobs:
           // 0..6: efectos; 7 volumen, 8 paneo (-1..1), 9 silencio, 10 release en segundos (0: el propio),
           // 20..28 ecualizador del canal en dB, 30..41 su compresor,
           // 60..75 control de pitch, 80 after touch, 81 SW1,
-          // 100..115 filtro, 120 y 121 sus perillas (corte y resonancia)
+          // 100..115 filtro, 120 y 121 sus perillas (corte y resonancia),
+          // 130..145 volumen (Amp)
           FN(void, nChannel)(JNIEnv *, jclass, jint chan, jint id, jfloat v) {
               if (chan < 0 || chan >= Synth::kChannels) return;
               Synth::Channel &c = engine()->synth.chan[chan];
@@ -1325,6 +1421,7 @@ jobs:
               else if (id == 80) c.tone.touch.store(v);
               else if (id == 81) c.tone.sw.store(v);
               else if (id >= 100 && id < 100 + FilterControl::COUNT) c.filter.set(id - 100, v);
+              else if (id >= 130 && id < 130 + AmpControl::COUNT) c.amp.set(id - 130, v);
               else if (id == 120) c.filter.cut.store(v);
               else if (id == 121) c.filter.res.store(v);
           }
@@ -1380,6 +1477,6 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: jniLibs-v11
+          name: jniLibs-v12
           path: jniLibs
           if-no-files-found: error
