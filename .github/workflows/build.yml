@@ -68,6 +68,27 @@ jobs:
               int count = 0, steps = 16, perBeat = 4;
           };
 
+          // Control de pitch de un sonido. Alturas en cents, tiempos en segundos.
+          struct PitchControl {
+              enum { SLOPE, SHAPE, RATE, ALWAYS, DELAY, WHEEL, TOUCH, SWITCH, START, START_TIME, END, END_TIME,
+                  GLIDE, GLIDE_MODE, GLIDE_TIME, MONO, COUNT };
+              std::atomic<float> p[COUNT];
+              std::atomic<float> touch{0.f}, sw{0.f};  // after touch y SW1 (CC80), 0..1
+
+              PitchControl() {
+                  for (auto &v : p) v.store(0.f);
+                  p[SLOPE].store(1.f);
+                  p[RATE].store(5.5f);
+                  p[WHEEL].store(50.f);
+              }
+              void set(int id, float v) {
+                  static const float lo[COUNT] = {-1, 0, 0.05f, 0, 0, 0, 0, 0, -1200, 0, -1200, 0, 0, 0, 0, 0};
+                  static const float hi[COUNT] = {2, 4, 30, 1200, 10, 1200, 1200, 1200, 1200, 10, 1200, 10, 2, 1, 10, 1};
+                  if (v == v) p[id].store(std::max(lo[id], std::min(hi[id], v)));
+              }
+              float get(int id) const { return p[id].load(std::memory_order_relaxed); }
+          };
+
           class Synth {
           public:
               static constexpr int kChannels = 96;     // 0..15 canales, resto banco de sonidos
@@ -77,12 +98,19 @@ jobs:
                   Effects fx;
                   MasterEq eq;                         // ecualizador propio del sonido
                   Compressor comp;
+                  PitchControl tone;
                   std::atomic<float> volume{1.f}, pan{0.f}, peak{0.f};
                   std::atomic<bool> mute{false};
                   std::atomic<float> release{0.f};     // segundos; 0: el del instrumento
                   // Solo del hilo de audio
                   bool pedal = false;
-                  float bend = 1, mod = 0, cc = 1, expr = 1, pitch = 1, gl = 0, gr = 0;
+                  float bend = 1, mod = 0, cc = 1, expr = 1, gl = 0, gr = 0;
+                  float modNow = 0, touchNow = 0, swNow = 0;       // los controles, suavizados
+                  double phase = 0;                    // vibrato
+                  float lfo = 0, chance = 0;
+                  int last = -1;                       // ultima nota, para el portamento
+                  struct Key { int note, vel; } keys[16];
+                  int held = 0;                        // teclas puestas, en mono
                   float str[8] = {1, 1, 1, 1, 1, 1, 1, 1};
                   int tail = 0;
               };
@@ -118,6 +146,8 @@ jobs:
                       std::lock_guard<std::mutex> g(slotLock_);
                       for (Voice &v : voices_) if (v.chan == c) v.active = false;
                       slots_[c].swap(next);
+                      chan[c].last = -1;
+                      chan[c].held = 0;
                   }
               }
 
@@ -173,7 +203,8 @@ jobs:
               std::shared_ptr<Instrument> slots_[kChannels + 1];
               uint64_t now_ = 0;                       // muestras desde el inicio
               std::mutex slotLock_;
-              double lfo_ = 0;
+              struct Voice;
+              float glide_ = 0, glideStep_ = 0;        // de la nota que empieza
               Pattern pat_, nextPat_;
               std::mutex patLock_;
               bool newPat_ = false;
@@ -185,15 +216,12 @@ jobs:
                   std::fill(out, out + n * 2, 0.f);
                   bool used[kChannels + 1] = {};
                   for (const Voice &v : voices_) if (v.active) used[v.chan] = true;
-                  lfo_ += 2 * M_PI * 5.5 * n / rate_;
-                  if (lfo_ > 2 * M_PI) lfo_ -= 2 * M_PI;
                   for (int c = 0; c <= kChannels; c++) {
                       Channel &h = chan[c];
                       if (used[c]) h.tail = rate_ * 4;                // cola de reverb
                       else if (h.tail <= 0) continue;
                       else h.tail -= n;
-                      h.pitch = h.bend;
-                      if (h.mod > 0) h.pitch *= std::exp2(h.mod * 0.5f / 12 * (float) std::sin(lfo_));
+                      vibrato(h, n);
                       std::fill(bus_, bus_ + n * 2, 0.f);
                       if (used[c]) for (Voice &v : voices_)
                           if (v.active && v.chan == c) renderVoice(v, h, bus_, n);
@@ -218,6 +246,57 @@ jobs:
                   for (int i = 0; i < n * 2; i++) out[i] *= m;
                   comp.process(out, n);
                   for (int i = 0; i < n * 2; i++) out[i] = std::tanh(out[i]);
+              }
+
+              static void follow(float &v, float to) {
+                  v += (to - v) * 0.2f;
+                  if (std::fabs(to - v) < 0.002f) v = to;
+              }
+
+              void vibrato(Channel &h, int n) {
+                  const PitchControl &t = h.tone;
+                  follow(h.modNow, h.mod);
+                  follow(h.touchNow, t.touch.load(std::memory_order_relaxed));
+                  follow(h.swNow, t.sw.load(std::memory_order_relaxed));
+                  h.phase += (double) t.get(PitchControl::RATE) * n / rate_;
+                  if (h.phase >= 1) {
+                      h.phase -= std::floor(h.phase);
+                      rnd_ ^= rnd_ << 13; rnd_ ^= rnd_ >> 17; rnd_ ^= rnd_ << 5;
+                      h.chance = (rnd_ >> 8) / 8388608.f - 1;
+                  }
+                  const float x = (float) h.phase;
+                  switch ((int) t.get(PitchControl::SHAPE)) {
+                      case 0: h.lfo = std::sin(2 * (float) M_PI * x); break;
+                      case 1: h.lfo = x < 0.25f ? 4 * x : x < 0.75f ? 2 - 4 * x : 4 * x - 4; break;
+                      case 2: h.lfo = x < 0.5f ? 1.f : -1.f; break;
+                      case 3: h.lfo = 1 - 2 * x; break;
+                      default: h.lfo = h.chance; break;
+                  }
+              }
+
+              // Afinacion de una nota en este bloque: bend, vibrato, envolvente, portamento y pendiente
+              float tuning(Voice &v, const Channel &h, int n) {
+                  typedef PitchControl P;
+                  const P &t = h.tone;
+                  const float slope = t.get(P::SLOPE), age = (float) (now_ - v.born) / rate_;
+                  float depth = h.modNow * t.get(P::WHEEL) + h.touchNow * t.get(P::TOUCH) + h.swNow * t.get(P::SWITCH);
+                  const float always = t.get(P::ALWAYS), wait = t.get(P::DELAY);
+                  if (always > 0) depth += always * (wait <= 0 ? 1.f : std::max(0.f, std::min(1.f, (age - wait) / (wait * 0.5f + 0.1f))));
+                  float cents = depth * h.lfo + (v.note - 60) * (slope - 1) * 100;
+                  if (!v.tail) {
+                      const float in = t.get(P::START_TIME), out = t.get(P::END_TIME);
+                      if (age < in) cents += t.get(P::START) * (1 - age / in);
+                      if (v.releasing) {
+                          v.gone += n;
+                          cents += t.get(P::END) * (out <= 0 ? 1.f : std::min(1.f, v.gone / (out * rate_)));
+                      }
+                      if (v.glide != 0) {
+                          cents += v.glide * slope * 100;
+                          const float step = v.glideStep * n;
+                          v.glide = std::fabs(v.glide) <= step ? 0.f : v.glide - std::copysign(step, v.glide);
+                      }
+                  }
+                  return cents == 0 ? h.bend : h.bend * std::exp2(cents / 1200);
               }
 
               // Dispara los golpes que tocan ahora. Devuelve si el ritmo esta en marcha.
@@ -258,6 +337,9 @@ jobs:
                   uint64_t born = 0;
                   double pos = 0, step = 0;
                   float gl = 0, gr = 0, env = 1, relMul = 1;
+                  float glide = 0, glideStep = 0;  // portamento: teclas que faltan, y cuantas por muestra
+                  float gone = 0;                  // muestras desde que se solto
+                  bool tail = false;               // muestra de tecla soltada
                   int stage = 3, holdLeft = 0;     // 0 ataque, 1 sostenido inicial, 2 caida, 3 estable
                   float eg = 1, egStep = 0;
                   // Parciales del tono sintetico: estado, giro por muestra, frecuencia y caida
@@ -278,7 +360,7 @@ jobs:
                       const Event &e = queue_[r & (kQueue - 1)];
                       Channel &h = chan[e.chan];
                       switch (e.type) {
-                          case OFF: noteOff(e.chan, e.note, e.str); break;
+                          case OFF: keyUp(e.chan, e.note, e.str); break;
                           case ON: noteOn(e.chan, e.note, e.vel, e.str); break;
                           case PEDAL: setPedal(e.chan, e.vel != 0); break;
                           case STRING: if (e.str >= 0) h.str[e.str] = std::exp2(e.vel / 1200.f); break;
@@ -290,6 +372,10 @@ jobs:
                               h.bend = 1;
                               h.mod = 0;
                               h.pedal = false;
+                              h.last = -1;
+                              h.held = 0;
+                              h.tone.touch.store(0.f);
+                              h.tone.sw.store(0.f);
                               for (Voice &v : voices_) if (v.active && v.chan == e.chan) fade(v, 0.05f);
                               break;
                       }
@@ -311,6 +397,47 @@ jobs:
               }
 
               bool oneShot(const Voice &v) const { return v.region >= 0 && v.inst->regions[v.region].oneShot; }
+
+              static bool dropKey(Channel &h, int note) {              // devuelve si era la que sonaba
+                  for (int i = 0; i < h.held; i++) if (h.keys[i].note == note) {
+                      bool top = i == h.held - 1;
+                      for (h.held--; i < h.held; i++) h.keys[i] = h.keys[i + 1];
+                      return top;
+                  }
+                  return false;
+              }
+
+              // En mono, al soltar la nota que suena vuelve la anterior que siga pulsada
+              void keyUp(int c, int note, int str) {
+                  Channel &h = chan[c];
+                  bool top = str < 0 && dropKey(h, note);
+                  if (top && h.held > 0 && h.tone.get(PitchControl::MONO) > 0.5f)
+                      start(c, h.keys[h.held - 1].note, h.keys[h.held - 1].vel, true);
+                  else noteOff(c, note, str);
+              }
+
+              // Nota de teclado, con portamento y mono. legato: habia otra tecla puesta
+              void start(int c, int note, int vel, bool legato) {
+                  typedef PitchControl P;
+                  Channel &h = chan[c];
+                  const int mode = (int) h.tone.get(P::GLIDE);
+                  const float time = h.tone.get(P::GLIDE_TIME);
+                  float gap = 0;
+                  if (h.last >= 0 && time > 0 && (mode == 1 || (mode == 2 && legato))) {
+                      const Voice *newest = nullptr;                  // si aun iba en camino, sigue desde ahi
+                      for (const Voice &v : voices_)
+                          if (v.active && v.chan == c && !v.tail && (!newest || v.age > newest->age)) newest = &v;
+                      gap = h.last - note + (newest && newest->note == h.last ? newest->glide : 0.f);
+                  }
+                  if (h.tone.get(P::MONO) > 0.5f)
+                      for (Voice &v : voices_) if (v.active && v.chan == c && !v.releasing) { v.down = false; fade(v, 0.03f); }
+                  glide_ = gap;
+                  // Modo 0: siempre a la misma velocidad (tiempo por octava); 1: siempre el mismo tiempo
+                  glideStep_ = (h.tone.get(P::GLIDE_MODE) < 0.5f ? 12.f : std::fabs(gap)) / (std::max(time, 0.001f) * rate_);
+                  startRegions(c, note, vel, -1, false, now_);
+                  glide_ = 0;
+                  h.last = note;
+              }
 
               void noteOff(int c, int note, int str) {
                   int vel = 0;
@@ -353,10 +480,21 @@ jobs:
 
               void noteOn(int c, int note, int vel, int str) {
                   noteOff(c, note, str);
-                  if (str >= 0) {
-                      chan[c].str[str] = 1;
-                      for (Voice &v : voices_) if (v.active && v.chan == c && v.str == str) fade(v, 0.04f);
+                  if (str < 0) {
+                      Channel &h = chan[c];
+                      bool legato = false;
+                      for (const Voice &v : voices_) legato |= v.active && v.down && v.chan == c;
+                      dropKey(h, note);
+                      if (h.tone.get(PitchControl::MONO) < 0.5f) h.held = 0;
+                      else {
+                          if (h.held == 16) dropKey(h, h.keys[0].note);
+                          h.keys[h.held++] = {note, vel};
+                      }
+                      start(c, note, vel, legato);
+                      return;
                   }
+                  chan[c].str[str] = 1;
+                  for (Voice &v : voices_) if (v.active && v.chan == c && v.str == str) fade(v, 0.04f);
                   startRegions(c, note, vel, str, false, now_);
               }
 
@@ -388,6 +526,9 @@ jobs:
                       v.str = released ? -1 : str;
                       v.vel = vel;
                       v.down = !released;
+                      v.tail = released;
+                      v.glide = released ? 0.f : glide_;
+                      v.glideStep = glideStep_;
                       float g = r.gain * (1 - r.veltrack + r.veltrack * vg);
                       if (released) g *= std::pow(10.f, -r.rtDecay * (float) (now_ - born) / rate_ / 20);
                       v.region = (int) i;
@@ -410,6 +551,8 @@ jobs:
                   v.note = note;
                   v.str = str;
                   v.vel = 1;
+                  v.glide = glide_;
+                  v.glideStep = glideStep_;
                   v.gl = v.gr = g * 0.45f;
                   double f = 440.0 * std::pow(2.0, (note - 69) / 12.0);
                   for (int k = 0; k < 6; k++) {
@@ -427,7 +570,7 @@ jobs:
               }
 
               void renderVoice(Voice &v, const Channel &h, float *out, int frames) {
-                  const float pitch = v.str >= 0 ? h.pitch * h.str[v.str] : h.pitch;
+                  const float pitch = tuning(v, h, frames) * (v.str >= 0 ? h.str[v.str] : 1.f);
                   const double step = v.step * pitch;
                   if (v.region < 0 && pitch != v.tuned) {
                       v.tuned = pitch;
@@ -998,7 +1141,7 @@ jobs:
           FN(jboolean, nStart)(JNIEnv *, jclass) { return engine()->start(); }
           FN(void, nStop)(JNIEnv *, jclass) { engine()->stop(); }
           FN(jint, nBurst)(JNIEnv *, jclass) { return engine()->burst(); }
-          FN(jint, nVersion)(JNIEnv *, jclass) { return 9; }
+          FN(jint, nVersion)(JNIEnv *, jclass) { return 10; }
           // Cargar: nBegin, nAddSample/nAddRegion..., nCommit
           FN(void, nBegin)(JNIEnv *, jclass) { engine()->staging = std::make_shared<Instrument>(); }
           FN(void, nCommit)(JNIEnv *, jclass, jint chan, jboolean tone) {
@@ -1060,7 +1203,8 @@ jobs:
               else if (id == 50) engine()->setBursts((int) v);
           }
           // 0..6: efectos; 7 volumen, 8 paneo (-1..1), 9 silencio, 10 release en segundos (0: el propio),
-          // 20..28 ecualizador del canal en dB, 30..41 su compresor
+          // 20..28 ecualizador del canal en dB, 30..41 su compresor,
+          // 60..75 control de pitch, 80 after touch, 81 SW1
           FN(void, nChannel)(JNIEnv *, jclass, jint chan, jint id, jfloat v) {
               if (chan < 0 || chan >= Synth::kChannels) return;
               Synth::Channel &c = engine()->synth.chan[chan];
@@ -1071,6 +1215,9 @@ jobs:
               else if (id == 10) c.release.store(v);
               else if (id >= 20 && id < 20 + MasterEq::kBands) c.eq.gain[id - 20].store(std::max(-18.f, std::min(18.f, v)));
               else if (id >= 30 && id < 30 + Compressor::COUNT) c.comp.set(id - 30, v);
+              else if (id >= 60 && id < 60 + PitchControl::COUNT) c.tone.set(id - 60, v);
+              else if (id == 80) c.tone.touch.store(v);
+              else if (id == 81) c.tone.sw.store(v);
           }
           // Medidores del compresor; canal -1: la mezcla. 0 entrada, 1 salida, 2 dB que baja
           FN(jfloat, nMeter)(JNIEnv *, jclass, jint chan, jint which) {
@@ -1124,6 +1271,6 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: jniLibs-v9
+          name: jniLibs-v10
           path: jniLibs
           if-no-files-found: error
